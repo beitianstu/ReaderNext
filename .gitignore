@@ -1,0 +1,17 @@
+**/build/
+.gradle/
+.kotlin/
+.idea/
+local.properties
+signing/
+*.keystore
+*.jks
+*.password
+*.key
+*.pem
+*.apk
+*.idsig
+*.log
+.env*
+.codex-*/
+AGENTS.md
