@@ -25,7 +25,9 @@ public final class FanqieProvider extends ContentProvider {
     private FanqiePlugin chapterClient(FanqiePlugin owner)throws Exception{ChapterSession session=chapterSessions.get();if(session==null||session.owner!=owner){session=new ChapterSession(owner);chapterSessions.set(session);}return session.client;}
     @Override public boolean onCreate(){
         try{android.content.pm.ApplicationInfo info=getContext().getPackageManager().getApplicationInfo(getContext().getPackageName(),android.content.pm.PackageManager.GET_META_DATA);if(info.metaData!=null)chapterThreads=Math.max(1,Math.min(64,info.metaData.getInt("com.watchreader.fanqie.MAX_CHAPTER_THREADS",4)));}catch(Exception ignored){}
-        chapterRequests=new Semaphore(chapterThreads);
+        // A reader can consume EOF just before the provider closes/releases its old pipe.
+        // Keep a small handoff buffer, as the original 4-worker/8-pipe protocol did.
+        chapterRequests=new Semaphore(chapterThreads+4);
         // The semaphore bounds active requests; idle workers expire without retaining chapter sessions.
         chapterExecutor=new ThreadPoolExecutor(0,Integer.MAX_VALUE,15,TimeUnit.SECONDS,new SynchronousQueue<>());
         return true;
