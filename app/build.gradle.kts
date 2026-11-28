@@ -21,9 +21,10 @@ android {
         applicationId = "com.watchreader"
         minSdk = 29
         targetSdk = 29
-        versionCode = 9
-        versionName = "1.4.0"
-        testInstrumentationRunner = "com.watchreader.ReaderPagingInstrumentation"
+        versionCode = 21
+        versionName = "1.6.4"
+        testInstrumentationRunner = providers.gradleProperty("readerNext.testRunner")
+            .getOrElse("com.watchreader.ReaderPagingInstrumentation")
     }
 
     signingConfigs {
@@ -55,6 +56,7 @@ android {
     }
 
     compileOptions {
+        isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
@@ -103,7 +105,11 @@ kotlin {
 }
 
 dependencies {
-    implementation(project(":mochi-compose"))
+    coreLibraryDesugaring(libs.desugar.nio)
+    implementation(libs.jsoup)
+    implementation(libs.mochi.compose)
+    implementation(libs.mochi.ios)
+    implementation(libs.mochi.icons)
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(platform(libs.androidx.compose.bom))
