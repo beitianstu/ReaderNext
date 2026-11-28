@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -47,6 +48,14 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import ui.feice.mochi.basic.MochiBarButton
 import ui.feice.mochi.basic.MochiButton
+import ui.feice.mochi.basic.MochiDialog
+import ui.feice.mochi.basic.MochiDialogAction
+import ui.feice.mochi.basic.MochiDialogActionRole
+import ui.feice.mochi.basic.MochiSwitch
+import ui.feice.mochi.icons.MochiIonicon
+import ui.feice.mochi.list.MochiListPickerRow
+import ui.feice.mochi.effect.content.crossfadeOrChange
+import kotlinx.collections.immutable.persistentListOf
 import ui.feice.mochi.basic.MochiSearchBar
 import ui.feice.mochi.basic.MochiSheet
 import ui.feice.mochi.basic.MochiSheetContent
@@ -57,13 +66,18 @@ import ui.feice.mochi.basic.Text
 import ui.feice.mochi.basic.rememberMochiSheetState
 import ui.feice.mochi.basic.rememberMochiToastState
 import ui.feice.mochi.effect.overscroll.ProvideMochiOverscroll
+import ui.feice.mochi.effect.glass.mochiBackdropSource
+import ui.feice.mochi.effect.glass.rememberMochiBackdrop
+import ui.feice.mochi.theme.MochiDefaults
 import ui.feice.mochi.list.MochiListButton
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
 import ui.feice.mochi.list.MochiListSliderRow
 import ui.feice.mochi.navigation.MochiCompactTitleScaffold
+import ui.feice.mochi.navigation.MochiLazyCompactTitleScaffold
 import ui.feice.mochi.navigation.MochiNavHost
-import ui.feice.mochi.navigation.MochiPeerTransition
+import ui.feice.mochi.navigation.MochiTabScaffold
+import ui.feice.mochi.navigation.rememberMochiTabScaffoldState
 import ui.feice.mochi.navigation.rememberMochiNavigator
 import ui.feice.mochi.theme.ColorSchemeMode
 import ui.feice.mochi.theme.MochiTheme
@@ -73,7 +87,7 @@ import ui.feice.mochi.utils.mochiEnableEdgeToEdge
 private const val HomeRoute = "home"
 private const val SettingsRoute = "settings"
 
-private val ImportMimeTypes = arrayOf("text/plain", "text/*", "application/octet-stream")
+private val ImportMimeTypes = arrayOf("text/plain", "text/*", "application/pdf", "application/epub+zip", "application/octet-stream")
 
 private enum class RootTab { Home, Fanqie, Settings }
 
@@ -145,90 +159,47 @@ private fun PhoneApp(
     onRefreshLibrary: () -> Unit,
 ) {
     ReadingAppTheme {
-        val view = LocalView.current
-        val dark = MochiTheme.colorScheme.isDark
-        SideEffect {
-            view.context.findActivity()?.window?.let { window ->
-                WindowCompat.getInsetsController(window, view).apply {
-                    isAppearanceLightStatusBars = !dark
-                    isAppearanceLightNavigationBars = !dark
-                }
-            }
-        }
-
-        var tabIndex by rememberSaveable { mutableIntStateOf(rootTab(requestedTab).ordinal) }
-        val tab = RootTab.entries[tabIndex.coerceIn(RootTab.entries.indices)]
+        val tabs = rememberMochiTabScaffoldState(rootTab(requestedTab).ordinal)
+        val tab = RootTab.entries[tabs.selectedIndex.coerceIn(RootTab.entries.indices)]
         val homeNav = rememberMochiNavigator(HomeRoute)
         val fanqieNav = rememberMochiNavigator(FanqieRootRoute)
         val settingsNav = rememberMochiNavigator(SettingsRoute)
         val toast = rememberMochiToastState()
+        val items = rememberRootTabItems()
 
         LaunchedEffect(requestId) {
-            if (requestId > 0) tabIndex = rootTab(requestedTab).ordinal
-        }
-        LaunchedEffect(Unit) {
-            if (applyInitialTab) tabIndex = rootTab(requestedTab).ordinal
-        }
-
-        val selectTab: (Int) -> Unit = { index ->
-            val next = RootTab.entries[index.coerceIn(RootTab.entries.indices)]
-            if (next == tab) {
-                when (next) {
-                    RootTab.Home -> homeNav.popTo(0)
-                    RootTab.Fanqie -> fanqieNav.popTo(0)
-                    RootTab.Settings -> settingsNav.popTo(0)
-                }
-            } else {
-                tabIndex = next.ordinal
+            if (requestId > 0) {
+                fanqieNav.popTo(0)
+                tabs.select(rootTab(requestedTab).ordinal)
             }
         }
-
-        // 分组/详情/阅读等子页由 MochiNavHost 处理返回；根页返回主页。
-        val subPageHandlesBack = tab == RootTab.Fanqie && fanqieNav.canPop
-        BackHandler(enabled = tab != RootTab.Home && !subPageHandlesBack) {
-            tabIndex = RootTab.Home.ordinal
+        LaunchedEffect(Unit) {
+            if (applyInitialTab) tabs.select(rootTab(requestedTab).ordinal)
         }
-
-        val showRootBar = tab != RootTab.Fanqie || fanqieNav.current == FanqieRootRoute
-
+        BackHandler(enabled = tab != RootTab.Home && !fanqieNav.canPop && !fanqieNav.isTransitioning) {
+            tabs.select(RootTab.Home.ordinal)
+        }
+        val goHome: () -> Unit = {
+            fanqieNav.popTo(0)
+            tabs.select(RootTab.Home.ordinal)
+        }
         ProvideMochiOverscroll {
             Box(Modifier.fillMaxSize()) {
-                // 三个根标签共用同一 Activity；底栏在 PeerTransition 外，固定不随页面滑动。
-                MochiPeerTransition(
-                    targetState = tab,
-                    // Use Mochi's default animated slide; visited pages remain retained by the component.
-                    pages = if (subPageHandlesBack) null else RootTab.entries,
-                    onPageChange = { tabIndex = it.ordinal },
-                    modifier = Modifier.fillMaxSize(),
-                ) { root ->
-                    when (root) {
-                        RootTab.Home -> MochiNavHost(homeNav, Modifier.fillMaxSize()) {
-                            LibraryPage(
-                                revision = revision,
-                                onMessage = { message -> toast.show(message) },
-                            )
-                        }
-
-                        RootTab.Fanqie -> fanqie.FanqieContent(
-                            nav = fanqieNav,
-                            onGoHome = { tabIndex = RootTab.Home.ordinal },
-                        )
-
-                        RootTab.Settings -> MochiNavHost(settingsNav, Modifier.fillMaxSize()) {
-                            SettingsPage(
-                                onRefreshLibrary = onRefreshLibrary,
-                                onGoHome = { tabIndex = RootTab.Home.ordinal },
-                            )
+                // The tab scaffold is the root route of the same navigator as grouped books.
+                // Pushes cover it as one surface, so the library owns bar hiding and back order.
+                fanqie.FanqieContent(nav = fanqieNav, onGoHome = goHome, rootContent = {
+                    MochiTabScaffold(items = items, state = tabs, collapseOnScroll = false) { index ->
+                        when (RootTab.entries[index]) {
+                            RootTab.Home -> MochiNavHost(homeNav, Modifier.fillMaxSize()) {
+                                LibraryPage(revision = revision, onMessage = { toast.show(it) })
+                            }
+                            RootTab.Fanqie -> fanqie.GroupsPage(fanqieNav)
+                            RootTab.Settings -> MochiNavHost(settingsNav, Modifier.fillMaxSize()) {
+                                SettingsPage(onRefreshLibrary = onRefreshLibrary, onGoHome = goHome)
+                            }
                         }
                     }
-                }
-                if (showRootBar) {
-                    RootTabBar(
-                        selected = tab.ordinal,
-                        onSelect = selectTab,
-                        modifier = Modifier.align(Alignment.BottomCenter),
-                    )
-                }
+                })
                 MochiToastHost(toast)
             }
         }
@@ -250,6 +221,8 @@ private fun LibraryPage(
     var error by remember { mutableStateOf<String?>(null) }
     var askedPermission by rememberSaveable { mutableStateOf(false) }
     var showImport by rememberSaveable { mutableStateOf(false) }
+    var showZeppTransfer by rememberSaveable { mutableStateOf(false) }
+    var openZeppAfterImport by remember { mutableStateOf(false) }
     var showFilter by remember { mutableStateOf(false) }
     var showSort by remember { mutableStateOf(false) }
     val gridState = rememberLazyGridState()
@@ -299,7 +272,7 @@ private fun LibraryPage(
     val visible = remember(books, query, filter, sort) {
         ShelfRules.localVisible(books, query, filter, sort)
     }
-    val subtitle = if (scanning && books.isEmpty()) "正在扫描本机 TXT…" else "本地书库，${visible.size}/${books.size} 本"
+    val subtitle = if (scanning && books.isEmpty()) "正在扫描本机书籍…" else "本地书库，${visible.size}/${books.size} 本"
     LaunchedEffect(query, filter, sort) { gridState.scrollToItem(0) }
 
     val importSheet = rememberMochiSheetState(listOf(MochiSheetDetent.Medium))
@@ -341,7 +314,7 @@ private fun LibraryPage(
         if (scanning && books.isEmpty()) {
             item(span = { GridItemSpan(maxLineSpan) }, key = "home-scanning") {
                 MochiListSection {
-                    MochiListRow("正在扫描本机 TXT…", loading = true)
+                    MochiListRow("正在扫描本机书籍…", loading = true)
                 }
             }
         }
@@ -350,11 +323,11 @@ private fun LibraryPage(
                 Column(Modifier.fillMaxWidth()) {
                     MochiListSection(
                         header = "本机书库",
-                        footer = "支持 UTF-8 / GBK 的 TXT。导入后会复制到 App 私有目录，卸载时一起删除。",
+                        footer = "支持 TXT（UTF-8 / GBK）、EPUB、PDF。导入后会复制到 App 私有目录，卸载时一起删除。",
                     ) {
                         MochiListRow(
                             title = "还没有书",
-                            subtitle = "点右上角「导入」选择 TXT，或放到 Download 目录后重新扫描",
+                            subtitle = "点右上角「导入」选择文件，或放到 Download 目录后重新扫描",
                         )
                     }
                     Spacer(Modifier.height(12.dp))
@@ -362,7 +335,7 @@ private fun LibraryPage(
                         onClick = { showImport = true },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("导入 TXT", style = MochiTheme.textStyles.bodyLarge)
+                        Text("导入书籍", style = MochiTheme.textStyles.bodyLarge)
                     }
                 }
             }
@@ -391,7 +364,13 @@ private fun LibraryPage(
         }
     }
 
-    MochiSheet(state = importSheet, onDismiss = { showImport = false }) {
+    MochiSheet(state = importSheet, onDismiss = {
+        showImport = false
+        if (openZeppAfterImport) {
+            openZeppAfterImport = false
+            showZeppTransfer = true
+        }
+    }) {
         MochiSheetHeader(
             "导入",
             actions = { MochiBarButton("关闭", onClick = { showImport = false }) },
@@ -401,7 +380,7 @@ private fun LibraryPage(
                 footer = "官方缓存需要 root；没有 root 时会直接放弃，主程序不读取 Cookie 或账号文件。",
             ) {
                 MochiListRow(
-                    "导入本机 TXT",
+                    "导入本机书籍",
                     subtitle = "通过系统文件选择器复制到私有书库",
                     chevron = true,
                     onClick = {
@@ -427,9 +406,17 @@ private fun LibraryPage(
                         if (!scanning) scope.launch { reload() }
                     },
                 )
+                MochiListRow("传书到 Zepp", subtitle = "将一本本地 TXT 发送到 WatchReader", chevron = true,
+                    onClick = {
+                        openZeppAfterImport = true
+                        importSheet.hide()
+                    })
             }
         }
     }
+
+    val zeppBooks = remember(books) { books.filter { BookFormat.fromName(it.file.name) == BookFormat.TXT } }
+    ZeppTransferSheet(visible = showZeppTransfer, books = zeppBooks, onDismiss = { showZeppTransfer = false })
 
     ShelfChoiceSheet(
         visible = showFilter,
@@ -471,6 +458,18 @@ private fun SettingsPage(
     var readingTheme by remember {
         mutableStateOf(ReadingAppearance.normalizeTheme(prefs.getString(ReadingAppearance.KEY_THEME, ReadingAppearance.DEFAULT_THEME)))
     }
+    var appStyle by remember {
+        mutableStateOf(AppAppearance.normalizeStyle(prefs.getString(AppAppearance.KEY_STYLE, AppAppearance.DEFAULT_STYLE)))
+    }
+    var scrollBlur by remember { mutableStateOf(prefs.getBoolean(AppAppearance.KEY_BLUR, AppAppearance.DEFAULT_BLUR)) }
+    var confirmGlass by rememberSaveable { mutableStateOf(false) }
+    val themeReveal = LocalAppThemeReveal.current
+    val chooseStyle: (String) -> Unit = { next ->
+        themeReveal.crossfadeOrChange {
+            appStyle = next
+            prefs.edit().putString(AppAppearance.KEY_STYLE, next).apply()
+        }
+    }
     DisposableEffect(prefs) {
         val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { source, key ->
             when (key) {
@@ -478,6 +477,8 @@ private fun SettingsPage(
                 ReadingAppearance.KEY_LINE_HEIGHT -> lineSpacing = ReadingAppearance.clampLineHeight(source.getFloat(ReadingAppearance.KEY_LINE_HEIGHT, ReadingAppearance.DEFAULT_LINE_HEIGHT))
                 ReadingAppearance.KEY_PARAGRAPH_SPACING -> paragraphSpacing = ReadingAppearance.clampParagraphSpacing(source.getFloat(ReadingAppearance.KEY_PARAGRAPH_SPACING, ReadingAppearance.DEFAULT_PARAGRAPH_SPACING))
                 ReadingAppearance.KEY_THEME -> readingTheme = ReadingAppearance.normalizeTheme(source.getString(ReadingAppearance.KEY_THEME, ReadingAppearance.DEFAULT_THEME))
+                AppAppearance.KEY_STYLE -> appStyle = AppAppearance.normalizeStyle(source.getString(AppAppearance.KEY_STYLE, AppAppearance.DEFAULT_STYLE))
+                AppAppearance.KEY_BLUR -> scrollBlur = source.getBoolean(AppAppearance.KEY_BLUR, AppAppearance.DEFAULT_BLUR)
             }
         }
         prefs.registerOnSharedPreferenceChangeListener(listener)
@@ -487,74 +488,121 @@ private fun SettingsPage(
         runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }
             .getOrNull() ?: "未知"
     }
+    val supportsScrollBlur = AppAppearance.usesBlur(true, Build.VERSION.SDK_INT)
 
     Box(Modifier.fillMaxSize()) {
-        MochiCompactTitleScaffold(
+        MochiLazyCompactTitleScaffold(
             title = "设置",
             subtitle = "阅读外观，书库",
         ) {
-            MochiListSection(
-                header = "正文字号",
-                footer = "当前 ${fontSize}sp，作用于阅读页；下次打开书生效。",
-            ) {
-                MochiListRow("字号", value = "$fontSize sp")
-                MochiListSliderRow(
-                    value = fontSize.toFloat(),
-                    onValueChange = {
-                        val next = it.roundToInt().coerceIn(12, 30)
-                        if (next != fontSize) {
-                            fontSize = next
-                            prefs.edit().putInt(PhoneLibrary.FONT_SIZE, next).apply()
-                        }
-                    },
-                    valueRange = 12f..30f,
-                    steps = 17,
-                )
+            item("settings-0") {
+                MochiListSection(
+                    header = "界面风格",
+                    footer = "玻璃和滚动边缘模糊均需要 Android 13。阅读背景独立设置。",
+                ) {
+                    MochiListPickerRow("风格", options = persistentListOf("纯色", "LiquidGlass"),
+                        selectedIndex = if (appStyle == AppAppearance.LIQUID_GLASS) 1 else 0,
+                        onSelect = { index ->
+                            if (index == 1 && appStyle != AppAppearance.LIQUID_GLASS) confirmGlass = true
+                            else if (index == 0) chooseStyle(AppAppearance.SOLID)
+                        })
+                    MochiListRow("滚动边缘模糊", trailing = {
+                        MochiSwitch(checked = supportsScrollBlur && scrollBlur, enabled = supportsScrollBlur, onCheckedChange = { enabled ->
+                            themeReveal.crossfadeOrChange {
+                                scrollBlur = enabled
+                                prefs.edit().putBoolean(AppAppearance.KEY_BLUR, enabled).apply()
+                            }
+                        })
+                    })
+                }
+            }
+            item("settings-1") {
+                MochiListSection(
+                    header = "正文字号",
+                    footer = "当前 ${fontSize}sp，作用于阅读页；下次打开书生效。",
+                ) {
+                    MochiListSliderRow(
+                        title = "字号",
+                        valueText = "$fontSize sp",
+                        value = fontSize.toFloat(),
+                        onValueChange = {
+                            val next = it.roundToInt().coerceIn(12, 30)
+                            if (next != fontSize) {
+                                fontSize = next
+                                prefs.edit().putInt(PhoneLibrary.FONT_SIZE, next).apply()
+                            }
+                        },
+                        valueRange = 12f..30f,
+                        steps = 17,
+                    )
+                }
             }
 
-            ReaderAppearanceSections(
-                lineSpacing = lineSpacing,
-                paragraphSpacing = paragraphSpacing,
-                onParagraphSpacing = { requested ->
-                    val next = ReadingAppearance.clampParagraphSpacing(requested)
-                    paragraphSpacing = next
-                    prefs.edit().putFloat(ReadingAppearance.KEY_PARAGRAPH_SPACING, next).apply()
-                },
-                readingTheme = readingTheme,
-                onLineSpacing = { requested ->
-                    val next = ReadingAppearance.clampLineHeight(requested)
-                    lineSpacing = next
-                    prefs.edit().putFloat(ReadingAppearance.KEY_LINE_HEIGHT, next).apply()
-                },
-                onReadingTheme = { requested ->
-                    val next = ReadingAppearance.normalizeTheme(requested)
-                    readingTheme = next
-                    prefs.edit().putString(ReadingAppearance.KEY_THEME, next).apply()
-                },
-            )
-            MochiListSection(
-                header = "书库",
-                footer = "卸载 App 会删除私有书库里的书，重要文件请保留原文件。",
-            ) {
-                MochiListButton("返回主页并重新扫描", onClick = {
-                    onRefreshLibrary()
-                    onGoHome()
-                })
+            ReadingAppearanceSection.entries.forEach { appearanceSection ->
+                item("reading-${appearanceSection.name}") {
+                    ReaderAppearanceSections(
+                        section = appearanceSection,
+                        lineSpacing = lineSpacing,
+                        paragraphSpacing = paragraphSpacing,
+                        onParagraphSpacing = { requested ->
+                            val next = ReadingAppearance.clampParagraphSpacing(requested)
+                            paragraphSpacing = next
+                            prefs.edit().putFloat(ReadingAppearance.KEY_PARAGRAPH_SPACING, next).apply()
+                        },
+                        readingTheme = readingTheme,
+                        onLineSpacing = { requested ->
+                            val next = ReadingAppearance.clampLineHeight(requested)
+                            lineSpacing = next
+                            prefs.edit().putFloat(ReadingAppearance.KEY_LINE_HEIGHT, next).apply()
+                        },
+                        onReadingTheme = { requested ->
+                            val next = ReadingAppearance.normalizeTheme(requested)
+                            readingTheme = next
+                            prefs.edit().putString(ReadingAppearance.KEY_THEME, next).apply()
+                        },
+                    )
+                }
+            }
+            item("settings-2") {
+                MochiListSection(
+                    header = "书库",
+                    footer = "卸载 App 会删除私有书库里的书，重要文件请保留原文件。",
+                ) {
+                    MochiListButton("返回主页并重新扫描", onClick = {
+                        onRefreshLibrary()
+                        onGoHome()
+                    })
+                }
             }
 
-            MochiListSection(header = "关于") {
-                MochiListRow("版本", value = versionName)
+            item("settings-3") {
+                MochiListSection(header = "关于") {
+                    MochiListRow("版本", value = versionName)
+                }
             }
 
-            // 根底栏固定浮在页面外，这里留出与底栏等高的可点击区。
-            Spacer(Modifier.height(84.dp))
         }
+        MochiDialog(visible = confirmGlass, onDismissRequest = { confirmGlass = false },
+            title = "启用 LiquidGlass？",
+            message = "玻璃效果会增加 GPU 负载和耗电，可随时切回纯色。",
+            icon = { MochiIonicon("warning") },
+            actions = persistentListOf(
+                MochiDialogAction("取消", role = MochiDialogActionRole.Cancel, onClick = { confirmGlass = false }),
+                MochiDialogAction("启用", role = MochiDialogActionRole.Primary, onClick = {
+                    confirmGlass = false
+                    chooseStyle(AppAppearance.LIQUID_GLASS)
+                }),
+            ))
     }
 }
 
 private fun openBook(context: Context, file: File, onMessage: (String) -> Unit) {
-    val intent = Intent(context, PhoneReaderActivity::class.java)
-        .putExtra(PhoneReaderActivity.EXTRA_PATH, file.absolutePath)
+    val activity = if (BookFormat.fromName(file.name) == BookFormat.PDF) {
+        PdfReaderActivity::class.java
+    } else {
+        PhoneReaderActivity::class.java
+    }
+    val intent = Intent(context, activity).putExtra(PhoneReaderActivity.EXTRA_PATH, file.absolutePath)
     try {
         context.startActivity(intent)
     } catch (t: Throwable) {
