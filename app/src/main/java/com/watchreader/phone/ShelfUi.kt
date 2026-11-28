@@ -24,6 +24,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -77,7 +82,13 @@ import ui.feice.mochi.basic.MochiTabBar
 import ui.feice.mochi.basic.MochiTabItem
 import ui.feice.mochi.basic.Text
 import ui.feice.mochi.basic.rememberMochiSheetState
-import ui.feice.mochi.effect.elastic.mochiPressDeform
+import ui.feice.mochi.effect.glass.MochiBackdrop
+import ui.feice.mochi.effect.glass.mochiBackdropSource
+import ui.feice.mochi.effect.glass.rememberMochiBarBackdrop
+import androidx.compose.foundation.shape.RoundedCornerShape
+import ui.feice.mochi.icons.MochiIonicon
+import ui.feice.mochi.navigation.MochiTabScaffoldDefaults
+import ui.feice.mochi.navigation.MochiTabReselectHandler
 import ui.feice.mochi.effect.overscroll.MochiScrollDefaults
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
@@ -86,7 +97,6 @@ import ui.feice.mochi.navigation.MochiScrollEdgeDefaults
 import ui.feice.mochi.navigation.MochiTitleBar
 import ui.feice.mochi.navigation.MochiTitleBarDefaults
 import ui.feice.mochi.navigation.mochiHideWhenCovered
-import ui.feice.mochi.navigation.mochiNavSource
 import ui.feice.mochi.shape.MochiConcentric
 import ui.feice.mochi.shape.MochiRoundedRectangle
 import ui.feice.mochi.theme.MochiDefaults
@@ -198,15 +208,14 @@ internal object ShelfRules {
     fun previewOf(books: List<BookInfo>): List<BookInfo> = books.take(4)
 
     fun fanqieProgressText(progress: ReadingProgress?, known: Boolean = true): String {
-        if (progress == null) return if (known) "未读" else "进度待同步"
-        val rate = progress.bookRate
+        val rate = progress?.bookRate ?: 0.0
         return when {
-            rate >= 0.995 -> "读完"
+            progress.finished() -> "读完"
             rate > 0.0 -> "${(rate * 100).roundToInt()}%"
-            progress.chapter > 0 -> "第 ${progress.chapter + 1} 章"
-            progress.charOffset > 0 -> "有本地进度"
-            progress.timestamp > 0 && progress.itemId.isNotBlank() -> "第 ${progress.chapter + 1} 章"
-            else -> "未开始"
+            progress != null && progress.started() && progress.chapter >= 0 -> "第 ${progress.chapter.toLong() + 1} 章"
+            progress.started() -> "在读"
+            known -> "未读"
+            else -> "进度待同步"
         }
     }
 
@@ -264,16 +273,18 @@ internal fun ShelfGridScreen(
     actionNavId: String? = null,
     onAction: (() -> Unit)? = null,
     onBack: (() -> Unit)? = null,
-    reserveBottomBar: Boolean = false,
+    @Suppress("UNUSED_PARAMETER") reserveBottomBar: Boolean = false,
     @Suppress("UNUSED_PARAMETER") selectedTab: Int? = null,
     @Suppress("UNUSED_PARAMETER") onSelectTab: (Int) -> Unit = {},
     state: LazyGridState = rememberLazyGridState(),
     columns: Int = rememberShelfColumns(),
+    titleBackdrop: MochiBackdrop? = if (MochiTheme.materials.bar != null) rememberMochiBarBackdrop() else null,
     content: LazyGridScope.() -> Unit,
 ) {
-    val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-    val navigationBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    val tabSpace = if (reserveBottomBar) 64.dp + navigationBottom + 12.dp else navigationBottom + 12.dp
+    val titleBarBottom = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + MochiTitleBarDefaults.Height
+    val tabSpace = MochiTabScaffoldDefaults.contentBottomPadding()
+    val edgeProgress = MochiScrollEdgeDefaults.progress(state)
+    MochiTabReselectHandler { state.animateScrollToItem(0) }
     val action = onAction
     val label = actionLabel
     val actions: (@Composable RowScope.() -> Unit)? =
@@ -289,12 +300,14 @@ internal fun ShelfGridScreen(
         LazyVerticalGrid(
             columns = GridCells.Fixed(columns),
             state = state,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .then(if (titleBackdrop != null) Modifier.mochiBackdropSource(titleBackdrop) else Modifier),
             contentPadding = PaddingValues(
                 start = 16.dp,
                 end = 16.dp,
-                top = statusTop + MochiTitleBarDefaults.Height + 12.dp,
-                bottom = tabSpace + 16.dp,
+                top = titleBarBottom + 12.dp,
+                bottom = tabSpace,
             ),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -307,30 +320,18 @@ internal fun ShelfGridScreen(
             modifier = Modifier.align(Alignment.TopCenter),
             navigationIcon = navigationIcon,
             actions = actions,
-            backgroundProgress = MochiScrollEdgeDefaults.progress(state),
+            backgroundProgress = edgeProgress,
+            backdrop = titleBackdrop,
         )
     }
 }
 
-/** 三个根页共用的真实 MochiTabBar；items 必须是 ImmutableList。 */
 @Composable
-internal fun RootTabBar(
-    selected: Int,
-    onSelect: (Int) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val items = remember {
-        persistentListOf(
-            MochiTabItem(label = "主页", icon = { tint -> HomeGlyph(tint) }),
-            MochiTabItem(label = "番茄", icon = { tint -> FanqieGlyph(tint) }),
-            MochiTabItem(label = "设置", icon = { tint -> SettingsGlyph(tint) }),
-        )
-    }
-    MochiTabBar(
-        selectedIndex = selected.coerceIn(0, items.lastIndex),
-        onSelect = onSelect,
-        items = items,
-        modifier = modifier.mochiHideWhenCovered(),
+internal fun rememberRootTabItems(): kotlinx.collections.immutable.ImmutableList<MochiTabItem> = remember {
+    persistentListOf(
+        MochiTabItem(label = "主页", icon = { tint -> MochiIonicon("home", tint = tint) }),
+        MochiTabItem(label = "番茄", icon = { tint -> MochiIonicon("leaf", tint = tint) }),
+        MochiTabItem(label = "设置", icon = { tint -> MochiIonicon("settings", tint = tint) }),
     )
 }
 
@@ -422,13 +423,18 @@ internal fun ShelfChoiceSheet(
     onDismiss: () -> Unit,
 ) {
     val state = rememberMochiSheetState(listOf(MochiSheetDetent.Medium))
+    var pendingSelection by remember { mutableStateOf<Int?>(null) }
     LaunchedEffect(visible) {
         if (visible) state.show() else state.hide()
     }
-    MochiSheet(state = state, onDismiss = onDismiss) {
+    MochiSheet(state = state, onDismiss = {
+        pendingSelection?.let(onSelect)
+        pendingSelection = null
+        onDismiss()
+    }) {
         MochiSheetHeader(
             title,
-            actions = { MochiBarButton("关闭", onClick = onDismiss) },
+            actions = { MochiBarButton("关闭", onClick = state::hide) },
         )
         MochiSheetContent {
             MochiListSection {
@@ -437,8 +443,8 @@ internal fun ShelfChoiceSheet(
                         label,
                         checked = index == selected,
                         onClick = {
-                            onSelect(index)
-                            onDismiss()
+                            pendingSelection = index
+                            state.hide()
                         },
                     )
                 }
@@ -457,22 +463,14 @@ internal fun ShelfBookCard(
     info: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    sourceKey: String? = null,
     cover: @Composable () -> Unit,
 ) {
-    val source = if (sourceKey != null) {
-        Modifier.mochiNavSource(sourceKey, 12.dp, MochiDefaults.groupedBackground())
-    } else {
-        Modifier
-    }
     val titleHeight = with(LocalDensity.current) {
         (MochiTheme.textStyles.bodyMedium.lineHeight.value * 2f).sp.toDp()
     }
     Column(
         modifier
             .fillMaxWidth()
-            .mochiPressDeform()
-            .then(source)
             .clip(MochiTheme.shapes.medium)
             .clickable(onClick = onClick)
             .semantics { contentDescription = "$title，$info" },
@@ -508,30 +506,22 @@ internal fun ShelfGroupCard(
     group: ShelfGroup,
     session: FanqieSession,
     preview: List<BookInfo>,
-    coverUrlFor: (BookInfo) -> String?,
+    coverUrlFor: (String) -> String?,
     revision: Int,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    sourceKey: String? = null,
-    onVisible: () -> Unit,
+    loadPreview: Boolean = true,
+    onVisible: suspend () -> Unit,
     onCoverUrl: (String, String) -> Unit = { _, _ -> },
 ) {
-    LaunchedEffect(group.id, group.count, revision, preview.isEmpty()) { onVisible() }
-    val source = if (sourceKey != null) {
-        Modifier.mochiNavSource(sourceKey, GroupCorner, MochiDefaults.groupedBackground())
-    } else {
-        Modifier
-    }
+    LaunchedEffect(group.id, group.count, revision, loadPreview, preview.isEmpty()) { if (loadPreview) onVisible() }
     val cellShape = remember(GroupCorner, GroupInset) {
-        MochiRoundedRectangle(MochiConcentric.inner(GroupCorner, GroupInset))
+        RoundedCornerShape(MochiConcentric.inner(GroupCorner, GroupInset))
     }
     val outerShape = remember(GroupCorner) { MochiRoundedRectangle(GroupCorner) }
     Column(
         modifier
             .fillMaxWidth()
-            .mochiPressDeform()
-            .then(source)
-            .clip(outerShape)
             .clickable(onClick = onClick)
             .semantics {
                 contentDescription = if (group.count >= 0) {
@@ -574,7 +564,9 @@ internal fun ShelfGroupCard(
                                         session = session,
                                         book = book,
                                         revision = revision,
-                                        knownUrl = coverUrlFor(book),
+                                        knownUrlProvider = { coverUrlFor(book.id) },
+                                        clip = false,
+                                        loadCover = loadPreview,
                                         modifier = Modifier.fillMaxSize(),
                                         shape = cellShape,
                                         onUrl = { url -> onCoverUrl(book.id, url) },
@@ -629,7 +621,6 @@ internal fun ShelfGroupCard(
         revision = revision,
         onClick = onClick,
         modifier = modifier,
-        sourceKey = null,
         onVisible = {},
     )
 }
@@ -645,16 +636,19 @@ internal fun FanqieCoverImage(
     revision: Int,
     modifier: Modifier = Modifier,
     knownUrl: String? = null,
+    knownUrlProvider: () -> String? = { knownUrl },
+    clip: Boolean = true,
+    loadCover: Boolean = true,
     shape: androidx.compose.ui.graphics.Shape,
     onUrl: (String) -> Unit = {},
 ) {
     var bitmap by remember(session, book.id, revision) { mutableStateOf(session.cachedThumb(book.id)) }
     val currentOnUrl by rememberUpdatedState(onUrl)
     // URL resolved by this same load is written back to the shelf; it must not restart the effect.
-    LaunchedEffect(session, book.id, revision) {
-        if (bitmap != null) return@LaunchedEffect
+    LaunchedEffect(session, book.id, revision, loadCover) {
+        if (!loadCover || bitmap != null) return@LaunchedEffect
         bitmap = try {
-            session.thumb(book, knownUrl)
+            session.thumb(book, knownUrlProvider())
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             null
@@ -670,10 +664,10 @@ internal fun FanqieCoverImage(
             bitmap = imageBitmap,
             contentDescription = "${book.title}封面",
             contentScale = ContentScale.Crop,
-            modifier = modifier.clip(shape),
+            modifier = if (clip) modifier.clip(shape) else modifier,
         )
     } else {
-        CoverPlaceholder(book.title, modifier, shape)
+        CoverPlaceholder(book.title, modifier, shape, clip)
     }
 }
 
@@ -697,6 +691,7 @@ internal fun CoverPlaceholder(
     title: String,
     modifier: Modifier = Modifier,
     shape: androidx.compose.ui.graphics.Shape = MochiTheme.shapes.medium,
+    clip: Boolean = true,
 ) {
     val scheme = MochiTheme.colorScheme
     val palette = remember(scheme) {
@@ -709,8 +704,7 @@ internal fun CoverPlaceholder(
     }
     val pair = palette[(title.hashCode() and Int.MAX_VALUE) % palette.size]
     Box(
-        modifier
-            .clip(shape)
+        (if (clip) modifier.clip(shape) else modifier)
             .background(pair.first)
             .padding(8.dp)
             .semantics { contentDescription = "$title，暂无封面" },
@@ -723,74 +717,5 @@ internal fun CoverPlaceholder(
             maxLines = 3,
             overflow = TextOverflow.Ellipsis,
         )
-    }
-}
-
-// ---------------- 根底栏图标（Canvas 手绘，lib 未提供图标集） ----------------
-
-@Composable
-private fun HomeGlyph(tint: Color) {
-    Canvas(Modifier.size(24.dp)) {
-        val w = size.width
-        val h = size.height
-        val stroke = Stroke(1.8.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
-        val path = Path().apply {
-            moveTo(w * 0.16f, h * 0.46f)
-            lineTo(w * 0.5f, h * 0.16f)
-            lineTo(w * 0.84f, h * 0.46f)
-            moveTo(w * 0.24f, h * 0.44f)
-            lineTo(w * 0.24f, h * 0.84f)
-            lineTo(w * 0.76f, h * 0.84f)
-            lineTo(w * 0.76f, h * 0.44f)
-            moveTo(w * 0.44f, h * 0.84f)
-            lineTo(w * 0.44f, h * 0.62f)
-            lineTo(w * 0.56f, h * 0.62f)
-            lineTo(w * 0.56f, h * 0.84f)
-        }
-        drawPath(path, tint, style = stroke)
-    }
-}
-
-@Composable
-private fun FanqieGlyph(tint: Color) {
-    Canvas(Modifier.size(24.dp)) {
-        val w = size.width
-        val h = size.height
-        val stroke = Stroke(1.8.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
-        drawCircle(
-            color = tint,
-            radius = minOf(w, h) * 0.29f,
-            center = Offset(w * 0.5f, h * 0.58f),
-            style = stroke,
-        )
-        val leaf = Path().apply {
-            moveTo(w * 0.5f, h * 0.28f)
-            lineTo(w * 0.37f, h * 0.34f)
-            moveTo(w * 0.5f, h * 0.28f)
-            lineTo(w * 0.63f, h * 0.34f)
-            moveTo(w * 0.5f, h * 0.24f)
-            lineTo(w * 0.5f, h * 0.34f)
-        }
-        drawPath(leaf, tint, style = stroke)
-    }
-}
-
-@Composable
-private fun SettingsGlyph(tint: Color) {
-    Canvas(Modifier.size(24.dp)) {
-        val w = size.width
-        val h = size.height
-        val stroke = 1.8.dp.toPx()
-        val lines = listOf(0.3f to 0.5f, 0.5f to 0.35f, 0.7f to 0.65f)
-        for ((y, x) in lines) {
-            drawLine(
-                tint,
-                Offset(w * 0.16f, h * y),
-                Offset(w * 0.84f, h * y),
-                strokeWidth = stroke,
-                cap = StrokeCap.Round,
-            )
-            drawCircle(tint, radius = 2.4.dp.toPx(), center = Offset(w * x, h * y))
-        }
     }
 }

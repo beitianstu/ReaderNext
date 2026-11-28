@@ -27,6 +27,7 @@ import androidx.compose.foundation.lazy.grid.LazyGridScope
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -69,11 +70,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import ui.feice.mochi.basic.MochiBarButton
 import ui.feice.mochi.basic.MochiButton
+import ui.feice.mochi.basic.MochiButtonStyle
+import androidx.compose.ui.text.font.FontWeight
 import ui.feice.mochi.basic.MochiSearchBar
 import ui.feice.mochi.basic.MochiTextField
 import ui.feice.mochi.basic.MochiToastHost
 import ui.feice.mochi.basic.Text
 import ui.feice.mochi.basic.rememberMochiToastState
+import ui.feice.mochi.effect.glass.LocalMochiBackdrop
+import ui.feice.mochi.effect.glass.rememberMochiBarBackdrop
 import ui.feice.mochi.effect.overscroll.ProvideMochiOverscroll
 import ui.feice.mochi.list.MochiListButton
 import ui.feice.mochi.list.MochiListRow
@@ -202,13 +207,15 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
     private var downloadDone by mutableIntStateOf(0)
     private var downloadTotal by mutableIntStateOf(0)
     private var downloadThreads by mutableIntStateOf(3)
-    private var downloadResult by mutableStateOf<File?>(null)
+    private var downloadFiles by mutableStateOf<Map<String, File>>(emptyMap())
+    private var downloadCheckToken = 0
     private var downloadError by mutableStateOf<String?>(null)
+    private var downloadBookId by mutableStateOf("")
+    private var downloadScopeKey = ""
+    private var downloadStates by mutableStateOf<Map<String, BookStatus>>(emptyMap())
     private val cancelDownload = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private var pendingRoute by mutableStateOf<String?>(null)
-    /** 从书架卡片打开详情时的 mochiNavSource key；异步加载完成后随 push 一起使用。 */
-    private var pendingSource by mutableStateOf<String?>(null)
     private var currentRoute by mutableStateOf(RouteShelf)
     private var fontSize by mutableIntStateOf(18)
     private var fontFamily by mutableStateOf("sans-serif")
@@ -226,6 +233,11 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
     private var syncJob: Job? = null
 
     private val snapshotStore = FanqieSnapshotStore(host)
+    private val savedShelfStore = SavedShelfStore(host)
+    private var savedShelf by mutableStateOf<SavedShelf?>(null)
+    private var addingBook by mutableStateOf<BookInfo?>(null)
+    private var savingShelf by mutableStateOf(false)
+    private var savingShelfError by mutableStateOf<String?>(null)
     private var snapshotScopeKey by mutableStateOf("")
     private var snapshotSavedAt by mutableStateOf(0L)
     private var snapshotLoaded by mutableStateOf(false)
@@ -237,7 +249,6 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
     private var awaitingBootstrap = false
     private val groupCache = LinkedHashMap<String, GroupCache>()
     private var loadingGroupId = ""
-    private val previewLoading = HashSet<String>()
     private var persistJob: Job? = null
 
     private val pluginLauncher = host.registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -266,11 +277,12 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
     )
 
     @Composable
-    internal fun FanqieContent(nav: MochiNavigator, onGoHome: () -> Unit) {
+    internal fun FanqieContent(nav: MochiNavigator, rootContent: (@Composable () -> Unit)? = null, onGoHome: () -> Unit) {
         val toast = rememberMochiToastState()
         ReadingSystemBars(nav.current == RouteReader && !controlsVisible)
         LaunchedEffect(Unit) { ensureStarted() }
         LaunchedEffect(sessionRevision) {
+            addingBook = null
             val directoryPending = chapters.isEmpty() && bookLoadJob?.isActive == true
             val detailsPending = detailsLoading
             if (bookLoading || detailsPending || bookLoadJob?.isActive == true || coverThumbJob?.isActive == true) {
@@ -293,20 +305,22 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                 nav.current != RouteCover && nav.current != RouteToc
             ) cancelBookLoad()
             if (nav.current != RouteFanqieDisplay) endDisplayFormatting()
-            // 从阅读/详情返回书架只刷新本机进度，不发起网络书架请求。
-            if ((nav.current == RouteShelf || nav.current.startsWith(RouteGroupPrefix)) && loggedIn) refreshShelfProgress()
+        }
+        LaunchedEffect(nav.current, nav.isTransitioning, loggedIn) {
+            // 等返回动画结束，再按最新进度重排或筛掉书卡。
+            if (!nav.isTransitioning && loggedIn &&
+                (nav.current == RouteShelf || nav.current.startsWith(RouteGroupPrefix))
+            ) refreshShelfProgress()
         }
         androidx.activity.compose.BackHandler(nav.current == RouteReader && controlsVisible) { controlsVisible = false }
 
         LaunchedEffect(pendingRoute) {
             val target = pendingRoute ?: return@LaunchedEffect
             pendingRoute = null
-            val source = pendingSource
-            pendingSource = null
             if (target == RouteToc) {
                 showToc = true
             } else if (nav.current != target) {
-                nav.push(target, from = source)
+                nav.push(target)
             }
         }
         LaunchedEffect(notice) {
@@ -316,9 +330,9 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
             }
         }
 
-        MochiNavHost(nav, Modifier.fillMaxSize()) { route ->
+        MochiNavHost(nav, Modifier.fillMaxSize(), windowGlass = false) { route ->
             when {
-                route == RouteShelf -> GroupsPage(nav)
+                route == RouteShelf -> if (rootContent != null) rootContent() else GroupsPage(nav)
                 route.startsWith(RouteGroupPrefix) -> GroupPage(nav, route.removePrefix(RouteGroupPrefix))
                 route == RouteSearch -> SearchPage(nav)
                 route == RouteBook -> BookPage(nav)
@@ -338,17 +352,25 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
         MochiToastHost(toast)
         ReaderChapterSheet(showToc, selected?.title.orEmpty(), chapters.map { it.title }, chapterIndex,
             onPick = { openChapter(it) }, onDismiss = { showToc = false })
+        addingBook?.let { book ->
+            val saved = savedShelf
+            if (saved != null) key(book.id, saved.snapshot.scopeKey) {
+                val choices = (listOf(SavedShelf.DefaultGroup) +
+                    groups.filter { it.id.isNotBlank() }.map { CachedGroup(it.id, it.name, it.count) } +
+                    saved.snapshot.groups).distinctBy { it.id }
+                SavedShelfSheet(book, choices, saved.memberships(book.id), savingShelf, savingShelfError,
+                    onSave = { groups, onSaved -> saveToShelf(book, groups, onSaved) },
+                    onDismiss = { addingBook = null })
+            }
+        }
     }
 
     // ---------------- 书架 / 搜索 ----------------
 
     private suspend fun refreshShelfProgress() {
-        if (!loggedIn) return
-        val ids = buildList {
-            addAll(shelf.map { it.id })
-            groupCache.values.forEach { cache -> addAll(cache.books.map { it.id }) }
-            previewById.values.forEach { books -> addAll(books.map { it.id }) }
-        }.distinct()
+        if (!loggedIn || !currentRoute.startsWith(RouteGroupPrefix)) return
+        val id = currentRoute.removePrefix(RouteGroupPrefix)
+        val ids = (groupCache[id]?.books.orEmpty() + savedShelf?.books(id).orEmpty()).map { it.id }.distinct()
         if (ids.isEmpty()) return
         val revision = sessionRevision
         val fresh = session.progressMap(ids)
@@ -370,16 +392,18 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
     }
 
     @Composable
-    private fun GroupsPage(nav: MochiNavigator) {
+    internal fun GroupsPage(nav: MochiNavigator) {
         val gridState = rememberLazyGridState()
-        val realGroups = remember(groups) { groups.filter { it.id.isNotBlank() } }
+        val coverUrlFor = remember { { id: String -> coverUrls[id] } }
+        val loadPreview = loggedIn && nav.current == RouteShelf && !nav.isTransitioning
+        val realGroups = remember(groups, savedShelf) { savedShelf?.groups(groups) ?: groups.filter { it.id.isNotBlank() } }
         val total = remember(realGroups) { realGroups.sumOf { maxOf(0, it.count) } }
         val subtitle = when {
             connecting -> if (loggedIn) "账号已保存，正在更新书架…" else "正在连接插件…"
             fatal != null -> if (loggedIn) "账号已保存，读取失败" else "连接失败"
             shelfError != null -> "账号已保存，书架待更新"
             !loggedIn -> "未连接账号"
-            else -> "${realGroups.size} 组，$total 本"
+            else -> if (realGroups.any { it.count < 0 }) "${realGroups.size} 组，含本机添加" else "${realGroups.size} 组，$total 本"
         }
         ShelfGridScreen(
             title = "番茄",
@@ -439,7 +463,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                         }
                     }
                 }
-                groupsGrid(realGroups, nav)
+                groupsGrid(realGroups, nav, loadPreview, coverUrlFor)
                 item(span = { GridItemSpan(maxLineSpan) }, key = "fanqie-footer") {
                     MochiListSection(
                         header = "账号与刷新",
@@ -465,24 +489,35 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
 
     @Composable
     private fun GroupPage(nav: MochiNavigator, id: String) {
-        val currentGroup = groups.firstOrNull { it.id == id }
+        val currentGroup = remember(id, groups, savedShelf) {
+            (savedShelf?.groups(groups) ?: groups).firstOrNull { it.id == id }
+        }
         val gridState = rememberLazyGridState()
-        val shelfItems = remember(shelf, progressById, progressKnownIds) {
-            shelf.map { book -> FanqieShelfItem(book, progressById[book.id], book.id in progressKnownIds) }
+        val gridBackdrop = if (MochiTheme.materials.bar != null) rememberMochiBarBackdrop() else null
+        val coverUrlFor = remember { { bookId: String -> coverUrls[bookId] } }
+        val cloudBooks = if (groupId == id) shelf else groupCache[id]?.books.orEmpty()
+        val hasMore = if (groupId == id) shelfMore else groupCache[id]?.more ?: false
+        val groupBooks = remember(id, cloudBooks, savedShelf) { savedShelf?.mergeBooks(id, cloudBooks) ?: cloudBooks }
+        val shelfItems = remember(groupBooks, progressById, progressKnownIds) {
+            groupBooks.map { book -> FanqieShelfItem(book, progressById[book.id], book.id in progressKnownIds) }
         }
         val displayed = remember(shelfItems, shelfFilter, shelfSort) {
             ShelfRules.fanqieVisible(shelfItems, shelfFilter, shelfSort)
         }
         var showFilter by remember { mutableStateOf(false) }
         var showSort by remember { mutableStateOf(false) }
-        LaunchedEffect(id, snapshotLoaded) {
+        LaunchedEffect(id, snapshotLoaded, loggedIn, currentGroup != null) {
             if (snapshotLoaded) activateGroup(id)
         }
         val subtitle = buildString {
             if (currentGroup != null && currentGroup.count >= 0) append("共 ").append(currentGroup.count).append(" 本")
-            if (shelfMore) {
+            if (savedShelf?.snapshot?.groupBooks?.get(id)?.isNotEmpty() == true) {
                 if (isNotEmpty()) append("，")
-                append("已加载 ").append(shelf.size)
+                append("含本机添加")
+            }
+            if (hasMore) {
+                if (isNotEmpty()) append("，")
+                append("已加载 ").append(cloudBooks.size)
             }
         }.ifEmpty { "分组" }
 
@@ -495,6 +530,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
             onAction = { showFilter = true },
             reserveBottomBar = false,
             state = gridState,
+            titleBackdrop = gridBackdrop,
         ) {
             if (currentGroup == null) {
                 item(span = { GridItemSpan(maxLineSpan) }, key = "fanqie-group-missing") {
@@ -519,27 +555,27 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                     }
                 }
             }
-            if (busy && shelf.isEmpty()) {
+            if (busy && groupBooks.isEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }, key = "fanqie-group-loading") {
                     MochiListSection { MochiListRow("正在加载该分组…", loading = true) }
                 }
             }
-            if (!busy && fatal == null && shelf.isEmpty()) {
+            if (!busy && fatal == null && groupBooks.isEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }, key = "fanqie-books-empty") {
                     MochiListSection(header = "该分组") {
                         MochiListRow("这个分组还没有书", subtitle = "返回分组或刷新重试")
                     }
                 }
             }
-            if (shelf.isNotEmpty() && displayed.isEmpty()) {
+            if (groupBooks.isNotEmpty() && displayed.isEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }, key = "fanqie-no-match") {
                     MochiListSection(header = "筛选结果", footer = "把阅读状态改回「全部」可看全部已加载书。") {
-                        MochiListRow("没有符合条件的书", subtitle = "当前共 ${shelf.size} 本")
+                        MochiListRow("没有符合条件的书", subtitle = "当前共 ${groupBooks.size} 本")
                     }
                 }
             }
-            bookGrid(displayed) { book, source -> openBook(book, readNow = false, sourceKey = source) }
-            if (shelfMore) {
+            bookGrid(displayed, coverUrlFor) { book -> openBook(book, readNow = false) }
+            if (hasMore) {
                 item(span = { GridItemSpan(maxLineSpan) }, key = "fanqie-more") {
                     MochiButton(
                         onClick = { scope.launch { loadGroup(id, reset = false) } },
@@ -551,35 +587,42 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                 }
             }
         }
-        ShelfChoiceSheet(
-            visible = showFilter,
-            title = "阅读状态",
-            options = ShelfReadFilter.entries.map { it.label },
-            selected = ShelfReadFilter.entries.indexOf(shelfFilter),
-            onSelect = { shelfFilter = ShelfReadFilter.entries[it] },
-            onDismiss = { showFilter = false },
-        )
-        ShelfChoiceSheet(
-            visible = showSort,
-            title = "排序",
-            options = ShelfSort.entries.map { it.label },
-            selected = ShelfSort.entries.indexOf(shelfSort),
-            onSelect = { shelfSort = ShelfSort.entries[it] },
-            onDismiss = { showSort = false },
-        )
+        CompositionLocalProvider(LocalMochiBackdrop provides gridBackdrop) {
+            ShelfChoiceSheet(
+                visible = showFilter,
+                title = "阅读状态",
+                options = ShelfReadFilter.entries.map { it.label },
+                selected = ShelfReadFilter.entries.indexOf(shelfFilter),
+                onSelect = { shelfFilter = ShelfReadFilter.entries[it] },
+                onDismiss = { showFilter = false },
+            )
+            ShelfChoiceSheet(
+                visible = showSort,
+                title = "排序",
+                options = ShelfSort.entries.map { it.label },
+                selected = ShelfSort.entries.indexOf(shelfSort),
+                onSelect = { shelfSort = ShelfSort.entries[it] },
+                onDismiss = { showSort = false },
+            )
+        }
     }
 
-    private fun LazyGridScope.groupsGrid(groups: List<ShelfGroup>, nav: MochiNavigator) {
-        items(groups, key = { "fanqie.group.${it.id}" }) { group ->
-            val source = "fanqie.group.${group.id}"
+    private fun LazyGridScope.groupsGrid(groups: List<ShelfGroup>, nav: MochiNavigator, loadPreview: Boolean,
+                                         coverUrlFor: (String) -> String?) {
+        items(groups, key = { "fanqie.group.${it.id}" }, contentType = { "fanqie-group" }) { group ->
+            val cloudPreview = previewById[group.id].orEmpty()
+            val preview = remember(group.id, cloudPreview, savedShelf) {
+                savedShelf?.preview(group.id, cloudPreview) ?: ShelfRules.previewOf(cloudPreview)
+            }
             ShelfGroupCard(
                 group = group,
                 session = session,
-                preview = previewById[group.id].orEmpty(),
-                coverUrlFor = { book -> coverUrls[book.id] },
+                preview = preview,
+                coverUrlFor = coverUrlFor,
                 revision = sessionRevision,
-                sourceKey = source,
-                onClick = { nav.push(RouteGroupPrefix + group.id, from = source) },
+                // 分组和书卡都会随书架数据移动，侧推的退场不依赖卡片坐标。
+                onClick = { nav.push(RouteGroupPrefix + group.id) },
+                loadPreview = loadPreview,
                 onVisible = { ensurePreview(group.id) },
                 onCoverUrl = { bookId, url -> rememberCover(bookId, url) },
             )
@@ -588,15 +631,14 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
 
     private fun LazyGridScope.bookGrid(
         entries: List<FanqieShelfItem>,
-        onOpen: (BookInfo, String) -> Unit,
+        coverUrlFor: (String) -> String?,
+        onOpen: (BookInfo) -> Unit,
     ) {
-        items(entries, key = { it.book.id }) { item ->
-            val source = "fanqie.book.${item.book.id}"
+        items(entries, key = { it.book.id }, contentType = { "fanqie-book" }) { item ->
             ShelfBookCard(
                 title = item.book.title,
                 info = ShelfRules.fanqieInfoText(item),
-                sourceKey = source,
-                onClick = { onOpen(item.book, source) },
+                onClick = { onOpen(item.book) },
             ) {
                 Box(Modifier.fillMaxWidth().aspectRatio(ShelfRules.CoverAspect)) {
                     FanqieCoverImage(
@@ -604,7 +646,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                         book = item.book,
                         revision = sessionRevision,
                         modifier = Modifier.fillMaxSize(),
-                        knownUrl = coverUrls[item.book.id],
+                        knownUrlProvider = { coverUrlFor(item.book.id) },
                         shape = MochiTheme.shapes.medium,
                         onUrl = { url -> rememberCover(item.book.id, url) },
                     )
@@ -621,6 +663,14 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
             shelfNext = cached?.next.orEmpty()
             shelfMore = cached?.more ?: false
         }
+        if (groups.none { it.id == id }) {
+            shelf = emptyList()
+            shelfMore = false
+            shelfNext = ""
+            fatal = null
+            scope.launch { cacheShelfProgress(savedShelf?.books(id).orEmpty()) }
+            return
+        }
         val cached = groupCache[id]
         if (cached != null) scope.launch { cacheShelfProgress(cached.books) }
         if (cached == null || System.currentTimeMillis() - cached.fetchedAt > GroupTtlMs) {
@@ -630,6 +680,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
 
     private suspend fun loadGroup(id: String, reset: Boolean) {
         if (!loggedIn) return
+        if (groups.none { it.id == id }) return
         if (loadingGroupId == id) return
         loadingGroupId = id
         val revision = sessionRevision
@@ -666,29 +717,17 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
         }
     }
 
-    private fun ensurePreview(groupId: String) {
-        if (!loggedIn) return
-        if (previewById.containsKey(groupId) || !previewLoading.add(groupId)) return
-        val cached = groupCache[groupId]?.books?.take(4).orEmpty()
-        if (cached.isNotEmpty()) {
-            previewById = previewById + (groupId to cached)
-            previewLoading.remove(groupId)
-            persistSnapshot()
-            return
-        }
+    private suspend fun ensurePreview(groupId: String) {
+        if (!loggedIn || previewById.containsKey(groupId) || groups.none { it.id == groupId }) return
         val revision = sessionRevision
-        scope.launch {
-            try {
-                val books = session.preview(groupId)
-                if (revision == sessionRevision && groups.any { it.id == groupId }) {
-                    previewById = previewById + (groupId to books)
-                    persistSnapshot()
-                }
-            } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-            } finally {
-                previewLoading.remove(groupId)
+        try {
+            val books = groupCache[groupId]?.books?.take(4) ?: session.preview(groupId)
+            if (revision == sessionRevision && groups.any { it.id == groupId }) {
+                previewById = previewById + (groupId to books)
+                persistSnapshot()
             }
+        } catch (t: Exception) {
+            if (t is CancellationException) throw t
         }
     }
 
@@ -770,12 +809,17 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
     }
 
     private fun clearShelfData() {
+        savedShelf = null
+        addingBook = null
+        savingShelfError = null
+        downloadStates = emptyMap()
+        downloadFiles = emptyMap()
+        cancelDownload.set(true)
         shelfError = null
         shelfProgressJob?.cancel()
         progressKnownIds = emptySet()
         groups = emptyList()
         groupCache.clear()
-        previewLoading.clear()
         loadingGroupId = ""
         previewById = emptyMap()
         coverUrls = emptyMap()
@@ -818,7 +862,10 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                         MochiListRow(
                             title = book.title,
                             subtitle = book.author.takeIf { it.isNotBlank() },
-                            chevron = true,
+                            trailing = {
+                                MochiBarButton(if (savedShelf?.memberships(book.id).isNullOrEmpty()) "加入" else "分组",
+                                    onClick = { chooseShelf(book) })
+                            },
                             onClick = { openBook(book, readNow = false) },
                         )
                     }
@@ -872,13 +919,13 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                         .clip(MochiRoundedRectangle(20.dp)).clickable { nav.push(RouteCover) }
                     if (thumb != null) {
                         Image(
-                            bitmap = thumb.asImageBitmap(),
+                            bitmap = remember(thumb) { thumb.asImageBitmap() },
                             contentDescription = "${book.title}封面，点击放大",
                             contentScale = androidx.compose.ui.layout.ContentScale.Fit,
                             modifier = coverModifier,
                         )
                     } else {
-                        CoverPlaceholder(book.title, coverModifier)
+                        CoverPlaceholder(book.title, coverModifier, clip = false)
                     }
                     Column(Modifier.weight(1f).padding(vertical = 8.dp, horizontal = 4.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -889,7 +936,22 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                         DetailInfo("最新章节", latestChapter ?: if (bookLoading) "正在读取目录…" else "暂无目录")
                         Box(Modifier.fillMaxWidth().height(0.5.dp)
                             .background(MochiTheme.colorScheme.onSurface.copy(alpha = 0.08f)))
-                        DetailInfo("阅读进度", progressLabel())
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box(Modifier.weight(1f)) { DetailInfo("阅读进度", readingChapterLabel()) }
+                            BookStatusIcon(BookStatus.sync(syncStatus), syncStatus) { notice = syncStatus }
+                        }
+                    }
+                }
+                Row(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    MochiButton(onClick = { openBook(book, readNow = true) },
+                        modifier = Modifier.weight(1.35f), style = MochiButtonStyle.Filled) {
+                        Text(if (hasKnownProgress) "继续阅读" else "开始阅读", maxLines = 1,
+                            style = MochiTheme.textStyles.body.copy(fontWeight = FontWeight.Medium))
+                    }
+                    MochiButton(onClick = { chooseShelf(book) },
+                        modifier = Modifier.weight(1f), style = MochiButtonStyle.Tonal) {
+                        Text(if (savedShelf?.memberships(book.id).isNullOrEmpty()) "加入书架" else "管理书架",
+                            maxLines = 1, style = MochiTheme.textStyles.body)
                     }
                 }
                 BookDescription(book.id, detail?.description?.takeIf { it.isNotBlank() }
@@ -901,15 +963,16 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                 }
             }
             MochiListSection {
-                MochiListRow("开始 / 继续阅读", chevron = true, onClick = { openBook(book, readNow = true) })
                 MochiListRow("章节目录", chevron = true, onClick = { showToc = true })
-                MochiListRow("同步进度", subtitle = progressLabel(), chevron = true, onClick = { syncNow() })
-            }
-            MochiListSection {
+                MochiListRow("同步进度", subtitle = readingChapterLabel(),
+                    trailing = { BookStatusIcon(BookStatus.sync(syncStatus), syncStatus) { notice = syncStatus } },
+                    onClick = { syncNow() })
                 MochiListRow(
-                    title = "下载到本地",
+                    title = "离线下载",
                     subtitle = "完整下载后加入本机书库，可离线阅读并同步进度",
                     chevron = true,
+                    trailing = { BookStatusIcon(downloadStates[book.id] ?: BookStatus.Unknown,
+                        downloadDescription(book.id)) { notice = downloadDescription(book.id) } },
                     onClick = { nav.push(RouteDownload) },
                 )
             }
@@ -937,7 +1000,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
         ) {
             MochiListSection(
                 header = "共 ${chapters.size} 章",
-                footer = if (shown < chapters.size) "已显示 $shown 章" else syncStatus,
+                footer = if (shown < chapters.size) "已显示 $shown 章" else null,
             ) {
                 if (chapters.isEmpty() && !busy) {
                     MochiListRow("这本书暂时没有可读章节")
@@ -996,7 +1059,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
             onSeek = { nav.push(RouteFanqieSeek) },
             onPrevPage = { currentReader?.turnPage(false, true) },
             onNextPage = { currentReader?.turnPage(true, true) },
-            readerContent = {
+            readerContent = { contentTopInset ->
                 key(content.itemId) {
                     ReaderPageTurn(pageTurnSerial, pageTurnForward, pageAnimation,
                         enabled = nav.current == RouteReader) {
@@ -1008,7 +1071,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                                 setChapterLayout(true)
                                 setStandaloneChapterTitle(content.title)
                                 setImmersiveTap(true)
-                                setPhoneContentInsets(78f, 30f)
+                                setPhoneContentInsets(contentTopInset, 30f)
                                 setReadingColors(palette.background, palette.body, palette.muted, palette.accent)
                                 // apply 的 Receiver 也有 fontSize/fontFamily 属性，必须用显式捕获值。
                                 setFontSize(desiredFontSize)
@@ -1030,6 +1093,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                         },
                         // uiMode/主题变化时只同步配色：不重设 book、不重排、不重新分页
                         update = { view ->
+                            view.setPhoneContentInsets(contentTopInset, 30f)
                             view.setReadingColors(palette.background, palette.body, palette.muted, palette.accent)
                         },
                         modifier = Modifier.fillMaxSize(),
@@ -1388,6 +1452,8 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
     @Composable
     private fun DownloadPage(nav: MochiNavigator) {
         val book = selected
+        val isThisJob = book?.id == downloadBookId && downloadScopeKey == snapshotScopeKey
+        val localFile = downloadFiles[book?.id]
         MochiCompactTitleScaffold(
             title = "下载到本地",
             subtitle = book?.title,
@@ -1398,19 +1464,25 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                 footer = "复用既有分章断点下载：中断后从已完成章节继续，完成后进入本机书库。",
             ) {
                 MochiListRow("章节", value = "${chapters.size} 章")
-                if (downloading) {
+                if (downloading && isThisJob) {
                     MochiListRow(
-                        "正在下载",
+                        "下载进度",
                         subtitle = "$downloadDone / $downloadTotal 章",
                         value = if (downloadTotal > 0) "${downloadDone * 100 / downloadTotal}%" else null,
+                        trailing = { BookStatusIcon(BookStatus.Downloading, "正在下载") },
                     )
                 }
-                downloadResult?.let { file ->
-                    MochiListRow("已完成", subtitle = file.name)
+                localFile?.let { file ->
+                    MochiListRow("本地文件", subtitle = file.name,
+                        trailing = { BookStatusIcon(BookStatus.Downloaded, "已下载到本地") })
                 }
-                downloadError?.let { message ->
-                    MochiListRow("下载中断", subtitle = message, destructive = true)
+                if (isThisJob) downloadError?.let { message ->
+                    MochiListRow("下载进度", subtitle = message, destructive = !message.startsWith("已暂停"),
+                        trailing = { BookStatusIcon(downloadStates[book?.id] ?: BookStatus.Error, message) })
                 }
+                if (!isThisJob) MochiListRow("本地下载", subtitle = if (downloading) "其他书籍正在下载，请等待完成或返回其下载页暂停" else null,
+                    trailing = { BookStatusIcon(downloadStates[book?.id] ?: BookStatus.Unknown,
+                        downloadDescription(book?.id.orEmpty())) })
             }
             MochiListSection(header = "下载线程", footer = "1–64 线程；高并发增加内存和带宽占用，可能受服务器限流。更改在下次下载生效。") {
                 MochiListRow("并行下载", value = "$downloadThreads 线程")
@@ -1427,7 +1499,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                     steps = 62,
                 )
             }
-            if (downloading) {
+            if (downloading && isThisJob) {
                 MochiButton(
                     onClick = { cancelDownload.set(true) },
                     modifier = Modifier.fillMaxWidth(),
@@ -1438,15 +1510,15 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                 MochiButton(
                     onClick = { if (book != null) startDownload(book) },
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = book != null && chapters.isNotEmpty(),
+                    enabled = !downloading && book != null && chapters.isNotEmpty(),
                 ) {
                     Text(
-                        if (downloadResult == null) "开始 / 继续下载" else "重新下载",
+                        if (localFile == null) "开始 / 继续下载" else "重新下载",
                         style = MochiTheme.textStyles.bodyLarge,
                     )
                 }
             }
-            downloadResult?.let { file ->
+            localFile?.let { file ->
                 MochiListSection {
                     MochiListButton("离线阅读这本书", onClick = {
                         startActivity(
@@ -1520,7 +1592,9 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                 val beforeLoggedIn = session.loggedIn
                 val ok = session.connect()
                 if (beforeScope != session.scope || beforeLoggedIn != ok) {
-                    clearShelfData()
+                    if (!ok || beforeLoggedIn || snapshotScopeKey != fanqieScopeKey(session.scope)) {
+                        clearShelfData()
+                    }
                     progressById = emptyMap()
                     sessionRevision++
                 }
@@ -1543,6 +1617,21 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                     }
                 }
                 snapshotLoaded = true
+                try {
+                    val saved = withContext(Dispatchers.IO) { savedShelfStore.load(key) }
+                    savedShelf = saved
+                    val restoredCovers = saved.snapshot.groupBooks.values.flatten()
+                        .filter { it.coverUrl.isNotBlank() }.associate { it.id to it.coverUrl }
+                    if (restoredCovers.isNotEmpty()) {
+                        coverUrls = coverUrls + restoredCovers
+                        restoredCovers.forEach { (id, url) -> session.rememberCoverUrl(id, url) }
+                        persistSnapshot()
+                    }
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    savedShelf = null
+                    notice = "本机添加的书架读取失败，原文件已保留；重新连接可重试"
+                }
                 refreshShelfProgress()
                 val staleGroups = groups.isEmpty() ||
                     System.currentTimeMillis() - snapshotSavedAt > GroupTtlMs
@@ -1613,6 +1702,47 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
         }
     }
 
+    private fun chooseShelf(book: BookInfo) {
+        if (!loggedIn || connecting) {
+            notice = "请先连接番茄账号"
+            return
+        }
+        if (savedShelf == null) {
+            notice = "本机书架尚未读取成功，请重新连接后重试"
+            return
+        }
+        if (savingShelf) return
+        savingShelfError = null
+        addingBook = book
+    }
+
+    private fun saveToShelf(book: BookInfo, chosen: List<CachedGroup>, onSaved: () -> Unit) {
+        val original = savedShelf ?: return
+        if (savingShelf || !loggedIn || original.snapshot.scopeKey != snapshotScopeKey) return
+        val revision = sessionRevision
+        val savedBook = CachedBook(book.id, book.title, book.author,
+            coverUrls[book.id] ?: session.coverUrl(book.id).orEmpty())
+        savingShelf = true
+        savingShelfError = null
+        scope.launch {
+            try {
+                val next = withContext(Dispatchers.IO) {
+                    original.assign(savedBook, chosen).also { savedShelfStore.save(it) }
+                }
+                if (revision != sessionRevision || next.snapshot.scopeKey != snapshotScopeKey) return@launch
+                savedShelf = next
+                onSaved()
+                notice = if (chosen.isEmpty()) "已移除本机添加记录" else "已保存到本机书架"
+                refreshShelfProgress()
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                if (revision == sessionRevision) savingShelfError = "保存失败，原书架已保留，请重试"
+            } finally {
+                savingShelf = false
+            }
+        }
+    }
+
     private fun runSearch(reset: Boolean) {
         val query = keyword.trim()
         if (query.isEmpty()) {
@@ -1636,7 +1766,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
         }
     }
 
-    private fun openBook(book: BookInfo, readNow: Boolean, sourceKey: String? = null) {
+    private fun openBook(book: BookInfo, readNow: Boolean) {
         if (selected?.id == book.id && bookLoadJob?.isActive == true) {
             if (readNow) pendingReadBookId = book.id
             return
@@ -1652,6 +1782,15 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
         val revision = sessionRevision
         val requestSession = session
         selected = book
+        val downloadRevision = sessionRevision
+        val checkToken = downloadCheckToken
+        scope.launch {
+            val local = requestSession.downloadedFile(book)
+            if (downloadRevision == sessionRevision && checkToken == downloadCheckToken) {
+                downloadStates = downloadStates + (book.id to BookStatus.afterDownloadCheck(downloadStates[book.id], local != null))
+                downloadFiles = if (local != null) downloadFiles + (book.id to local) else downloadFiles - book.id
+            }
+        }
         details = null
         detailsLoading = true
         detailsError = null
@@ -1665,7 +1804,6 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
         syncStatus = "正在读取进度…"
         chapterIndex = 0
         pendingReadBookId = if (readNow) book.id else ""
-        pendingSource = if (readNow) null else sourceKey
         requestSession.coverUrl(book.id)
             ?.takeIf { it.isNotBlank() }
             ?.takeIf { coverThumb == null }
@@ -1787,15 +1925,19 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
         }
     }
 
-    private fun progressLabel(): String {
-        val chapterId = if (hasKnownProgress) {
-            progressChapterId.ifBlank { resumeProgress?.itemId.orEmpty() }
-        } else {
-            ""
-        }
-        val title = chapters.firstOrNull { it.id == chapterId }?.title
-            ?.takeIf { it.isNotBlank() }
-        return DetailLabels.progress(syncStatus, title, hasKnownProgress)
+    private fun readingChapterLabel(): String {
+        val id = progressChapterId.ifBlank { resumeProgress?.itemId.orEmpty() }
+        val title = chapters.firstOrNull { it.id == id }?.title?.takeIf { it.isNotBlank() }
+        return DetailLabels.readingPosition(syncStatus, title, hasKnownProgress)
+    }
+
+    private fun downloadDescription(bookId: String): String = when (downloadStates[bookId]) {
+        BookStatus.Downloading -> "正在下载 $downloadDone / $downloadTotal 章"
+        BookStatus.Downloaded -> "已下载到本地"
+        BookStatus.Paused -> "下载已暂停，断点已保留"
+        BookStatus.Error -> "下载失败，可打开下载页重试"
+        null -> "正在检查本地下载"
+        else -> "本机尚无已完成的下载"
     }
 
     private fun openChapter(index: Int) {
@@ -1952,30 +2094,41 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
     private fun startDownload(book: BookInfo) {
         if (downloading) return
         val list = chapters
+        downloadBookId = book.id
+        downloadScopeKey = snapshotScopeKey
         if (list.isEmpty()) {
             downloadError = "没有可下载的章节"
+            downloadStates = downloadStates + (book.id to BookStatus.Error)
             return
         }
+        downloadCheckToken++
         cancelDownload.set(false)
         downloadError = null
-        downloadResult = null
         downloadDone = 0
         downloadTotal = list.size
         downloading = true
+        downloadStates = downloadStates + (book.id to BookStatus.Downloading)
+        val revision = sessionRevision
         scope.launch {
             try {
                 val result = session.download(book, list, downloadThreads, cancelDownload) { done, total ->
-                    downloadDone = done
-                    downloadTotal = total
+                    if (revision == sessionRevision) {
+                        downloadDone = done
+                        downloadTotal = total
+                    }
                 }
+                if (revision != sessionRevision) return@launch
                 if (result == null) {
                     downloadError = "已暂停，已完成章节保留"
+                    if (revision == sessionRevision) downloadStates = downloadStates + (book.id to BookStatus.Paused)
                 } else {
-                    downloadResult = result
+                    downloadFiles = downloadFiles + (book.id to result)
+                    if (revision == sessionRevision) downloadStates = downloadStates + (book.id to BookStatus.Downloaded)
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                downloadError = FanqieSession.errorText(t)
+                if (revision == sessionRevision) downloadError = FanqieSession.errorText(t)
+                if (revision == sessionRevision) downloadStates = downloadStates + (book.id to BookStatus.Error)
             } finally {
                 downloading = false
             }
@@ -1984,7 +2137,10 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
 
     private fun openPluginSetup() {
         try {
-            pluginLauncher.launch(session.client.configureIntent().putExtra(ReadingAppearance.KEY_THEME, readingTheme))
+            pluginLauncher.launch(session.client.configureIntent()
+                .putExtra(ReadingAppearance.KEY_THEME, ReadingAppearance.normalizeTheme(prefs.getString(ReadingAppearance.KEY_THEME, ReadingAppearance.DEFAULT_THEME)))
+                .putExtra(AppAppearance.KEY_STYLE, AppAppearance.normalizeStyle(prefs.getString(AppAppearance.KEY_STYLE, AppAppearance.DEFAULT_STYLE)))
+                .putExtra(AppAppearance.KEY_BLUR, prefs.getBoolean(AppAppearance.KEY_BLUR, AppAppearance.DEFAULT_BLUR)))
         } catch (t: Throwable) {
             fatal = FanqieSession.errorText(t)
         }

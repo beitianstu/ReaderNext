@@ -16,10 +16,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -32,6 +34,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
@@ -44,13 +47,18 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import ui.feice.mochi.basic.*
-import ui.feice.mochi.effect.content.MochiBlurVisibility
+import ui.feice.mochi.anim.mochiReduceMotion
+import ui.feice.mochi.effect.glass.MochiGlassSurface
+import ui.feice.mochi.effect.glass.mochiBackdropSource
+import ui.feice.mochi.effect.glass.rememberMochiBarBackdrop
+import ui.feice.mochi.navigation.mochiScrollEdgeFade
 import ui.feice.mochi.list.MochiListCard
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.navigation.MochiBackButton
 import ui.feice.mochi.navigation.MochiTitleBar
 import ui.feice.mochi.theme.MochiDefaults
 import ui.feice.mochi.theme.MochiTheme
+import ui.feice.mochi.icons.MochiIonicon
 import java.util.Date
 
 @Composable
@@ -74,7 +82,8 @@ private fun Context.activity(): Activity? = when (this) {
 
 @Composable
 @OptIn(ExperimentalLayoutApi::class)
-private fun ReadingInfo(title: String, progress: Int, palette: ReadingPalette? = null) {
+private fun ReadingInfo(title: String, progress: Int, palette: ReadingPalette? = null,
+                        visible: Boolean = true, onHeaderHeight: (Int) -> Unit = {}) {
     val context = LocalContext.current
     val infoBackground = palette?.background?.let { Color(it) } ?: MochiDefaults.groupedBackground()
     val infoText = palette?.muted?.let { Color(it) } ?: MochiTheme.colorScheme.onSurfaceVariant
@@ -113,8 +122,10 @@ private fun ReadingInfo(title: String, progress: Int, palette: ReadingPalette? =
         if (lifecycle == null || lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) register()
         onDispose { lifecycle?.removeObserver(observer); unregister() }
     }
-    Box(Modifier.fillMaxSize()) {
+    Box(Modifier.fillMaxSize().drawWithContent { if (visible) drawContent() }
+        .then(if (visible) Modifier else Modifier.clearAndSetSemantics {})) {
     Column(Modifier.align(Alignment.TopCenter).fillMaxWidth().background(infoBackground)
+        .onSizeChanged { onHeaderHeight(it.height) }
         .windowInsetsPadding(WindowInsets.statusBarsIgnoringVisibility).padding(horizontal = 20.dp, vertical = 8.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -129,14 +140,9 @@ private fun ReadingInfo(title: String, progress: Int, palette: ReadingPalette? =
     Row(Modifier.align(Alignment.BottomEnd).padding(end = 20.dp, bottom = 8.dp)
         .semantics(mergeDescendants = true) { contentDescription = "电池电量 $battery" },
         horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-        Canvas(Modifier.size(18.dp, 10.dp)) {
-            val width = size.width * 0.86f
-            drawRoundRect(color, size = Size(width, size.height), cornerRadius = CornerRadius(1.dp.toPx()), style = Stroke(1.dp.toPx()))
-            drawRect(color, topLeft = Offset(width, size.height * 0.3f), size = Size(size.width - width, size.height * 0.4f))
-            val fraction = (battery.removeSuffix("%").toFloatOrNull() ?: 0f).coerceIn(0f, 100f) / 100f
-            drawRect(color, topLeft = Offset(2.dp.toPx(), 2.dp.toPx()),
-                size = Size((width - 4.dp.toPx()) * fraction, size.height - 4.dp.toPx()))
-        }
+        val percent = battery.removeSuffix("%").toIntOrNull() ?: 0
+        MochiIonicon(when { percent > 75 -> "battery-full"; percent > 15 -> "battery-half"; else -> "battery-dead" },
+            tint = color, size = 18.dp)
         Text(battery, style = MochiTheme.textStyles.footnote, color = color)
     }
     }
@@ -154,7 +160,7 @@ internal fun ReaderPage(
     onSeek: () -> Unit,
     onPrevPage: () -> Unit,
     onNextPage: () -> Unit,
-    readerContent: @Composable () -> Unit,
+    readerContent: @Composable (topInsetDp: Float) -> Unit,
     bottomExtraActions: (@Composable () -> Unit)? = null,
     controlsVisible: Boolean = false,
     passiveTitle: String = title,
@@ -163,28 +169,66 @@ internal fun ReaderPage(
     readingPalette: ReadingPalette? = null,
 ) {
     val readingBackground = readingPalette?.background?.let { Color(it) } ?: MochiDefaults.groupedBackground()
+    val density = LocalDensity.current
+    var measuredHeaderPx by remember { mutableIntStateOf(0) }
+    val contentTop = maxOf(78f, measuredHeaderPx / density.density + 12f)
+    val progress = remember { Animatable(0f) }
+    val motion = MochiTheme.motionScheme
+    val reduceMotion = mochiReduceMotion()
+    LaunchedEffect(controlsVisible, reduceMotion) {
+        val target = if (controlsVisible) 1f else 0f
+        if (reduceMotion) progress.snapTo(target)
+        else progress.animateTo(target, if (controlsVisible) motion.defaultSpatial else motion.fastEffects)
+    }
+    val exiting by remember { derivedStateOf { progress.value > 0.001f } }
+    val showChrome = controlsVisible || exiting
+    val readerBackdrop = if (showChrome && MochiTheme.materials.bar != null) rememberMochiBarBackdrop(readingBackground) else null
     Box(Modifier.fillMaxSize().background(readingBackground)) {
-        readerContent()
-        if (!controlsVisible) ReadingInfo(passiveTitle, readingProgress, readingPalette)
-        MochiBlurVisibility(controlsVisible, Modifier.align(Alignment.TopCenter)) {
+        // Measure even when chrome is open. Create the view with final insets, preserving chapter-end entry.
+        if (measuredHeaderPx > 0) Box(Modifier.fillMaxSize().mochiBackdropSource(readerBackdrop)) {
+            readerContent(contentTop)
+        }
+        ReadingInfo(passiveTitle, readingProgress, readingPalette, visible = !controlsVisible,
+            onHeaderHeight = { measuredHeaderPx = it })
+        if (showChrome) ReaderEdgeChrome(top = true, progress = { progress.value }) {
             MochiTitleBar(title, subtitle = subtitle,
+                backdrop = readerBackdrop,
                 navigationIcon = onBack?.let { action -> { MochiBackButton(onClick = action) } },
                 actions = { MochiBarButton("目录", onClick = onToc, navId = ReaderTocNav) })
         }
-        MochiBlurVisibility(controlsVisible, Modifier.align(Alignment.BottomCenter)) {
-            Column(Modifier.fillMaxWidth().background(MochiDefaults.groupedBackground())
-                .navigationBarsPadding().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                QuickPageSwipeBar(onPrevPage = onPrevPage, onNextPage = onNextPage)
-                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+        if (showChrome) ReaderEdgeChrome(top = false, progress = { progress.value }) {
+            val panel: @Composable () -> Unit = {
+                Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MochiBarButton("阅读设置", onClick = onDisplay, navId = ReaderDisplayNav)
-                    MochiBarButton("进度", onClick = onSeek, navId = ReaderSeekNav)
-                    bottomExtraActions?.invoke()
+                    QuickPageSwipeBar(onPrevPage = onPrevPage, onNextPage = onNextPage)
+                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MochiBarButton("阅读设置", onClick = onDisplay, navId = ReaderDisplayNav)
+                        MochiBarButton("进度", onClick = onSeek, navId = ReaderSeekNav)
+                        bottomExtraActions?.invoke()
+                    }
                 }
+            }
+            Box(Modifier.fillMaxWidth().mochiScrollEdgeFade(readingBackground, bottom = true)) {
+                MochiGlassSurface(material = MochiTheme.materials.bar, backdrop = readerBackdrop,
+                    cornerRadius = 28.dp,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)) { panel() }
             }
         }
         overlay()
     }
+}
+
+@Composable
+private fun BoxScope.ReaderEdgeChrome(top: Boolean, progress: () -> Float, content: @Composable () -> Unit) {
+    Box(Modifier.align(if (top) Alignment.TopCenter else Alignment.BottomCenter)
+        .fillMaxWidth().graphicsLayer {
+            val fraction = progress()
+            // The layer already has its measured height on the first draw, including insets.
+            translationY = (if (top) -size.height else size.height) * (1f - fraction)
+            alpha = fraction.coerceIn(0f, 1f)
+            clip = false
+        }) { content() }
 }
 
 /**
