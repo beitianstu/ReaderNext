@@ -21,8 +21,8 @@ android {
         applicationId = "com.watchreader"
         minSdk = 29
         targetSdk = 29
-        versionCode = 21
-        versionName = "1.6.4"
+        versionCode = 22
+        versionName = "1.6.5"
         testInstrumentationRunner = providers.gradleProperty("readerNext.testRunner")
             .getOrElse("com.watchreader.ReaderPagingInstrumentation")
     }
