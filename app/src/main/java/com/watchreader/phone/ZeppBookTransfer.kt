@@ -38,6 +38,7 @@ internal class ZeppBookTransfer private constructor(
     private val title: String,
     private val bytes: ByteArray,
     private val id: String,
+    private val bookId: String,
     private val hash: Long,
     private val indexBytes: ByteArray,
     private val indexHash: Long,
@@ -52,6 +53,7 @@ internal class ZeppBookTransfer private constructor(
     fun run() {
         var complete = false
         var served = 0
+        var resumeBase = 0
         var indexServed = 0
         var lastProgress = 0
         try {
@@ -110,11 +112,23 @@ internal class ZeppBookTransfer private constructor(
                         val payload = if (isIndex) indexBytes else bytes
                         val currentServed = if (isIndex) indexServed else served
                         val last = (path == "done/$id" && served == bytes.size) || path == "already/$id"
-                        val count = if (offset != null && offset >= 0 && offset < payload.size &&
-                            offset % chunkBytes == 0 && offset <= currentServed) minOf(chunkBytes, payload.size - offset) else 0
+                        val base = if (isIndex) 0 else resumeBase
+                        val count = if (offset != null && offset >= base && offset < payload.size &&
+                            ((offset - base) % chunkBytes == 0 || offset % chunkBytes == 0) && offset <= currentServed) minOf(chunkBytes, payload.size - offset) else 0
                         val (status, replyJson) = when {
+                            path?.startsWith("prefix/$id/") == true -> {
+                                val parts = path.removePrefix("prefix/$id/").split('/')
+                                val length = parts.first().toIntOrNull()
+                                val expected = parts.getOrNull(1)?.takeIf { it.matches(Regex("[0-9]+")) }?.toUIntOrNull()
+                                if (parts.size == 2 && length != null && length in 1 until bytes.size &&
+                                    expected?.toLong() == fnv1a(bytes, 0, length)) {
+                                    resumeBase = length
+                                    served = maxOf(served, length)
+                                    "200 OK" to "{\"match\":true,\"offset\":$length}"
+                                } else "200 OK" to "{\"match\":false}"
+                            }
                             path == "meta" -> "200 OK" to
-                                "{\"id\":\"$id\",\"title\":${jsonQuote(title)},\"size\":${bytes.size},\"hash\":$hash,\"chunkSize\":$CHUNK_BYTES,\"batchSize\":$BATCH_BYTES,\"indexSize\":${indexBytes.size},\"indexHash\":$indexHash}"
+                                "{\"id\":\"$id\",\"bookId\":\"$bookId\",\"title\":${jsonQuote(title)},\"size\":${bytes.size},\"hash\":$hash,\"chunkSize\":$CHUNK_BYTES,\"batchSize\":$BATCH_BYTES,\"indexSize\":${indexBytes.size},\"indexHash\":$indexHash}"
                             count > 0 && offset != null && isBase64 -> "200 OK" to
                                 "{\"offset\":$offset,\"b64\":\"${Base64.getEncoder().encodeToString(payload.copyOfRange(offset, offset + count))}\"}"
                             count > 0 && offset != null -> "200 OK" to
@@ -132,8 +146,8 @@ internal class ZeppBookTransfer private constructor(
                         if (count > 0 && offset != null) {
                             if (isIndex) {
                                 indexServed = maxOf(indexServed, offset + count)
-                            } else if (offset == served) {
-                                served += count
+                            } else if (offset + count > served) {
+                                served = offset + count
                                 val progress = served * 100 / bytes.size
                                 if (progress != lastProgress) {
                                     lastProgress = progress
@@ -177,9 +191,9 @@ internal class ZeppBookTransfer private constructor(
             return null
         }
 
-        internal fun fnv1a(bytes: ByteArray): Long {
+        internal fun fnv1a(bytes: ByteArray, start: Int = 0, length: Int = bytes.size - start): Long {
             var hash = 0x811c9dc5.toInt()
-            for (byte in bytes) hash = (hash xor (byte.toInt() and 255)) * 0x01000193
+            for (i in start until start + length) hash = (hash xor (bytes[i].toInt() and 255)) * 0x01000193
             return hash.toLong() and 0xffffffffL
         }
 
@@ -236,8 +250,9 @@ internal class ZeppBookTransfer private constructor(
             val hash = fnv1a(bytes)
             val (indexBytes, indexHash) = buildChapterIndex(bytes, hash)
             val token = ByteArray(16).also { SecureRandom().nextBytes(it) }
+            val bookId = LocalBookAssets.resolveBookId(file, book.title.ifBlank { file.nameWithoutExtension }, book.author)
             val listener = ServerSocket(0, 4, bindAddress)
-            return ZeppBookTransfer(listener, title, bytes, id, hash, indexBytes, indexHash,
+            return ZeppBookTransfer(listener, title, bytes, id, bookId, hash, indexBytes, indexHash,
                 hex(token, 0, token.size), onProgress, onFinished)
         }
 

@@ -153,13 +153,77 @@ class ZeppBookTransferTest {
         }
     }
 
-    private fun getText(url: String): String {
+    @Test
+    fun bookIdFollowsSourcePriorityAndSurvivesAppend() {
+        val dir = Files.createTempDirectory("zepp-id").toFile()
+        try {
+            val file = File(dir, "Novel_123456.txt").apply { writeText("one") }
+            fun resolve() = LocalBookAssets.resolveBookId(file, "Novel", "Author")
+            assertEquals("fanqie-123456", resolve())
+            File(dir, file.name + ".fanqie.json").writeText("""{"book":{"id":987654}}""")
+            assertEquals("fanqie-987654", resolve())
+            File(dir, file.name + ".reader.json").writeText(
+                """{"schema":1,"title":"Novel","author":"Author","bookId":"existing:1"}""")
+            assertEquals("existing:1", resolve())
+
+            val local = File(dir, "local.txt").apply { writeText("one") }
+            val id = LocalBookAssets.resolveBookId(local, "Novel", "Author")
+            assertTrue(id.matches(Regex("local-[0-9a-f]{16}")))
+            assertEquals(LocalBookAssets.Info("Novel", "Author", id), LocalBookAssets.info(local))
+            local.appendText("two")
+            assertEquals(id, LocalBookAssets.resolveBookId(local, "Novel", "Author"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun matchingPrefixServesOnlyAppendedChapterAcrossBatchBoundary() {
+        val dir = Files.createTempDirectory("zepp-delta").toFile()
+        try {
+            val prefix = "第一章\n旧正文".toByteArray()
+            val delta = ("\n第二章\n" + "新正文".repeat(8000)).toByteArray()
+            val file = File(dir, "Novel_123456.txt").apply { writeBytes(prefix + delta) }
+            val transfer = ZeppBookTransfer.prepare(PhoneBook(file, "Novel", "", file.length(), 0f), {}, {})
+            val thread = Thread { transfer.run() }.apply { start() }
+            try {
+                val meta = getText("${transfer.address}/meta")
+                assertEquals("fanqie-123456", extractString(meta, "bookId"))
+                val id = extractString(meta, "id")
+                val hash = ZeppBookTransfer.fnv1a(prefix)
+                val probe = "${transfer.address}/prefix/$id/${prefix.size}"
+                assertEquals("""{"match":false}""", getText("$probe/${hash xor 1L}"))
+                getText("${transfer.address}/batch/$id/${prefix.size}", 404)
+                assertEquals("""{"match":true,"offset":${prefix.size}}""", getText("$probe/$hash"))
+                getText("${transfer.address}/batch/$id/0", 404)
+                val received = java.io.ByteArrayOutputStream()
+                while (received.size() < delta.size) {
+                    val offset = prefix.size + received.size()
+                    val part = getText("${transfer.address}/batch/$id/$offset")
+                    assertEquals(offset, extractInt(part, "offset"))
+                    val bytes = Base64.getDecoder().decode(extractString(part, "b64"))
+                    assertTrue(bytes.isNotEmpty())
+                    received.write(bytes)
+                }
+                assertArrayEquals(delta, received.toByteArray())
+                assertEquals("""{"ok":true}""", getText("${transfer.address}/done/$id"))
+            } finally {
+                transfer.close()
+                thread.join(2000)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun getText(url: String, status: Int = 200): String {
         val connection = URL(url).openConnection() as HttpURLConnection
         connection.connectTimeout = 2000
         connection.readTimeout = 2000
         try {
-            assertEquals(200, connection.responseCode)
-            return connection.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            assertEquals(status, connection.responseCode)
+            val body = if (status == 200) connection.inputStream else connection.errorStream
+            return body.bufferedReader(Charsets.UTF_8).readText()
         } finally {
             connection.disconnect()
         }
