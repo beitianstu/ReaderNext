@@ -85,6 +85,7 @@ import ui.feice.mochi.basic.rememberMochiSheetState
 import ui.feice.mochi.effect.glass.MochiBackdrop
 import ui.feice.mochi.effect.glass.mochiBackdropSource
 import ui.feice.mochi.effect.glass.rememberMochiBarBackdrop
+import ui.feice.mochi.effect.mask.mochiScrollEdgeBlur
 import androidx.compose.foundation.shape.RoundedCornerShape
 import ui.feice.mochi.icons.MochiIonicon
 import ui.feice.mochi.navigation.MochiTabScaffoldDefaults
@@ -296,13 +297,21 @@ internal fun ShelfGridScreen(
     val navigationIcon: (@Composable () -> Unit)? =
         onBack?.let { back -> { MochiBackButton(onClick = back) } }
 
+    val scrollEdgeBlurEnabled = MochiTheme.materials.scrollEdge != null
     Box(Modifier.fillMaxSize().background(MochiDefaults.groupedBackground())) {
         LazyVerticalGrid(
             columns = GridCells.Fixed(columns),
             state = state,
             modifier = Modifier
                 .fillMaxSize()
-                .then(if (titleBackdrop != null) Modifier.mochiBackdropSource(titleBackdrop) else Modifier),
+                .then(if (titleBackdrop != null) Modifier.mochiBackdropSource(titleBackdrop) else Modifier)
+                .then(
+                    if (scrollEdgeBlurEnabled) {
+                        Modifier.mochiScrollEdgeBlur(titleBarBottom, alpha = edgeProgress)
+                    } else {
+                        Modifier
+                    }
+                ),
             contentPadding = PaddingValues(
                 start = 16.dp,
                 end = 16.dp,
