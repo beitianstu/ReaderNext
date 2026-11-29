@@ -13,13 +13,22 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -47,16 +56,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
+import ui.feice.mochi.basic.MochiAlign
 import ui.feice.mochi.basic.MochiBarButton
 import ui.feice.mochi.basic.MochiButton
 import ui.feice.mochi.basic.MochiDialog
 import ui.feice.mochi.basic.MochiDialogAction
 import ui.feice.mochi.basic.MochiDialogActionRole
+import ui.feice.mochi.basic.MochiDropdown
+import ui.feice.mochi.basic.MochiDropdownDefaults
+import ui.feice.mochi.basic.MochiItem
 import ui.feice.mochi.basic.MochiSwitch
 import ui.feice.mochi.icons.MochiIonicon
-import ui.feice.mochi.list.MochiListPickerRow
+import ui.feice.mochi.effect.content.MochiBlurText
 import ui.feice.mochi.effect.content.crossfadeOrChange
+import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
 import ui.feice.mochi.basic.MochiSearchBar
 import ui.feice.mochi.basic.MochiSheet
 import ui.feice.mochi.basic.MochiSheetContent
@@ -71,6 +86,7 @@ import ui.feice.mochi.effect.glass.mochiBackdropSource
 import ui.feice.mochi.effect.glass.rememberMochiBackdrop
 import ui.feice.mochi.theme.MochiDefaults
 import ui.feice.mochi.list.MochiListButton
+import ui.feice.mochi.list.MochiListDefaults
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
 import ui.feice.mochi.list.MochiListSliderRow
@@ -510,7 +526,7 @@ private fun SettingsPage(
                     header = "界面风格",
                     footer = "玻璃和滚动边缘模糊均需要 Android 13。阅读背景独立设置。",
                 ) {
-                    MochiListPickerRow("风格", options = persistentListOf("纯色", "LiquidGlass"),
+                    ThemedListPickerRow("风格", options = persistentListOf("纯色", "LiquidGlass"),
                         selectedIndex = if (appStyle == AppAppearance.LIQUID_GLASS) 1 else 0,
                         onSelect = { index ->
                             if (index == 1 && appStyle != AppAppearance.LIQUID_GLASS) confirmGlass = true
@@ -580,7 +596,6 @@ private fun SettingsPage(
                 ) {
                     MochiListRow(
                         title = "音量键翻页",
-                        subtitle = "音量上键上一页，音量下键下一页",
                         trailing = {
                             MochiSwitch(checked = volumePageTurn, onCheckedChange = { enabled ->
                                 volumePageTurn = enabled
@@ -620,6 +635,76 @@ private fun SettingsPage(
                     chooseStyle(AppAppearance.LIQUID_GLASS)
                 }),
             ))
+    }
+}
+
+/**
+ * 与 MochiListPickerRow 外观一致，但恢复 Mochi 0.2.0 的弹出面板色（surfaceContainerHigh），
+ * 避免 Mochi 0.3.0 浅色模式下默认纯白面板在纸黄/浅绿等阅读主题下显得突兀。
+ */
+@Composable
+private fun ThemedListPickerRow(
+    title: String,
+    options: ImmutableList<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    enabled: Boolean = true,
+) {
+    val listColors = MochiListDefaults.colors()
+    var expanded by remember { mutableStateOf(false) }
+    val items = remember(options) { options.map(::MochiItem).toImmutableList() }
+    MochiListRow(
+        title = title,
+        enabled = enabled,
+        colors = listColors,
+        trailing = {
+            MochiDropdown(
+                expanded = expanded,
+                onExpandedChange = { expanded = it },
+                items = items,
+                onItemClick = onSelect,
+                enabled = enabled,
+                selectedIndex = selectedIndex,
+                colors = MochiDropdownDefaults.dropdownColors(
+                    buttonColor = MochiDefaults.fill().compositeOver(MochiDefaults.groupedContainer()),
+                    buttonContentColor = listColors.content,
+                    panelColor = MochiTheme.colorScheme.surfaceContainerHigh,
+                ),
+                behavior = MochiDropdownDefaults.behavior(align = MochiAlign.End),
+                buttonPadding = PaddingValues(horizontal = 12.dp),
+                buttonMinHeight = 34.dp,
+            ) {
+                val label = options.getOrNull(selectedIndex).orEmpty()
+                MochiBlurText(
+                    text = label,
+                    style = MochiTheme.textStyles.body,
+                    maxLines = 1,
+                )
+                Spacer(Modifier.width(6.dp))
+                PickerUpDownChevrons(tint = listColors.secondary)
+            }
+        },
+    )
+}
+
+@Composable
+private fun PickerUpDownChevrons(tint: androidx.compose.ui.graphics.Color) {
+    Canvas(Modifier.size(13.dp)) {
+        val w = size.width
+        val h = size.height
+        val stroke = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val up = Path().apply {
+            moveTo(w * 0.24f, h * 0.36f)
+            lineTo(w * 0.50f, h * 0.14f)
+            lineTo(w * 0.76f, h * 0.36f)
+        }
+        val down = Path().apply {
+            moveTo(w * 0.24f, h * 0.64f)
+            lineTo(w * 0.50f, h * 0.86f)
+            lineTo(w * 0.76f, h * 0.64f)
+        }
+        drawPath(up, color = tint, style = stroke)
+        drawPath(down, color = tint, style = stroke)
     }
 }
 

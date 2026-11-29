@@ -168,7 +168,6 @@ internal fun ReaderDisplayPage(
             ) {
                 MochiListRow(
                     title = "音量键翻页",
-                    subtitle = "音量上键上一页，音量下键下一页",
                     trailing = {
                         MochiSwitch(
                             checked = volumePageTurn,
