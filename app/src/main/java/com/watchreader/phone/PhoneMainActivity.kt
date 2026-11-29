@@ -7,6 +7,7 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -146,6 +147,11 @@ class PhoneMainActivity : ComponentActivity() {
         setIntent(intent)
         requestedTab.value = intent.getStringExtra(ExtraRootTab) ?: RootTabHomeValue
         tabRequestId++
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (::fanqie.isInitialized && fanqie.handleVolumeKeyEvent(event)) return true
+        return super.dispatchKeyEvent(event)
     }
 }
 
@@ -348,7 +354,7 @@ private fun LibraryPage(
             }
         }
 
-        items(visible, key = { it.file.absolutePath }) { book ->
+        items(visible, key = { it.file.absolutePath }, contentType = { "local-book" }) { book ->
             ShelfBookCard(
                 title = book.title,
                 info = ShelfRules.localInfoText(book),
@@ -462,6 +468,9 @@ private fun SettingsPage(
         mutableStateOf(AppAppearance.normalizeStyle(prefs.getString(AppAppearance.KEY_STYLE, AppAppearance.DEFAULT_STYLE)))
     }
     var scrollBlur by remember { mutableStateOf(prefs.getBoolean(AppAppearance.KEY_BLUR, AppAppearance.DEFAULT_BLUR)) }
+    var volumePageTurn by remember {
+        mutableStateOf(prefs.getBoolean(ReadingAppearance.KEY_VOLUME_PAGE_TURN, ReadingAppearance.DEFAULT_VOLUME_PAGE_TURN))
+    }
     var confirmGlass by rememberSaveable { mutableStateOf(false) }
     val themeReveal = LocalAppThemeReveal.current
     val chooseStyle: (String) -> Unit = { next ->
@@ -479,6 +488,7 @@ private fun SettingsPage(
                 ReadingAppearance.KEY_THEME -> readingTheme = ReadingAppearance.normalizeTheme(source.getString(ReadingAppearance.KEY_THEME, ReadingAppearance.DEFAULT_THEME))
                 AppAppearance.KEY_STYLE -> appStyle = AppAppearance.normalizeStyle(source.getString(AppAppearance.KEY_STYLE, AppAppearance.DEFAULT_STYLE))
                 AppAppearance.KEY_BLUR -> scrollBlur = source.getBoolean(AppAppearance.KEY_BLUR, AppAppearance.DEFAULT_BLUR)
+                ReadingAppearance.KEY_VOLUME_PAGE_TURN -> volumePageTurn = source.getBoolean(ReadingAppearance.KEY_VOLUME_PAGE_TURN, ReadingAppearance.DEFAULT_VOLUME_PAGE_TURN)
             }
         }
         prefs.registerOnSharedPreferenceChangeListener(listener)
@@ -559,6 +569,23 @@ private fun SettingsPage(
                             val next = ReadingAppearance.normalizeTheme(requested)
                             readingTheme = next
                             prefs.edit().putString(ReadingAppearance.KEY_THEME, next).apply()
+                        },
+                    )
+                }
+            }
+            item("settings-volume-turn") {
+                MochiListSection(
+                    header = "按键翻页",
+                    footer = "开启后，在阅读界面按音量上键翻上一页、音量下键翻下一页；离开阅读界面恢复正常音量调节。",
+                ) {
+                    MochiListRow(
+                        title = "音量键翻页",
+                        subtitle = "音量上键上一页，音量下键下一页",
+                        trailing = {
+                            MochiSwitch(checked = volumePageTurn, onCheckedChange = { enabled ->
+                                volumePageTurn = enabled
+                                prefs.edit().putBoolean(ReadingAppearance.KEY_VOLUME_PAGE_TURN, enabled).apply()
+                            })
                         },
                     )
                 }

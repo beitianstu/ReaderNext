@@ -29,6 +29,7 @@ import java.util.Locale
 import kotlin.math.roundToInt
 import ui.feice.mochi.basic.MochiBarButton
 import ui.feice.mochi.basic.MochiButton
+import ui.feice.mochi.basic.MochiSwitch
 import ui.feice.mochi.basic.Text
 import ui.feice.mochi.list.MochiListButton
 import ui.feice.mochi.list.MochiListRow
@@ -116,6 +117,8 @@ internal fun ReaderDisplayPage(
     onPageAnimation: ((String) -> Unit)? = null,
     paragraphSpacing: Float = ReadingAppearance.DEFAULT_PARAGRAPH_SPACING,
     onParagraphSpacing: ((Float) -> Unit)? = null,
+    volumePageTurn: Boolean = ReadingAppearance.DEFAULT_VOLUME_PAGE_TURN,
+    onVolumePageTurn: ((Boolean) -> Unit)? = null,
 ) {
     val families = remember {
         listOf(
@@ -156,6 +159,23 @@ internal fun ReaderDisplayPage(
                         onClick = { pickAnimation(option.key) },
                     )
                 }
+            }
+        }
+        if (onVolumePageTurn != null) {
+            MochiListSection(
+                header = "按键翻页",
+                footer = "开启后，在阅读界面按音量上键翻上一页、音量下键翻下一页；离开阅读界面恢复正常音量调节。",
+            ) {
+                MochiListRow(
+                    title = "音量键翻页",
+                    subtitle = "音量上键上一页，音量下键下一页",
+                    trailing = {
+                        MochiSwitch(
+                            checked = volumePageTurn,
+                            onCheckedChange = onVolumePageTurn,
+                        )
+                    },
+                )
             }
         }
         MochiListSection(

@@ -21,12 +21,31 @@ internal data class ReadingThemeOption(val key: String, val label: String)
 
 internal data class ReadingAnimationOption(val key: String, val label: String)
 
+internal enum class VolumeKeyPageAction { NONE, PREVIOUS, NEXT }
+
 internal object ReadingAppearance {
 
     const val KEY_LINE_HEIGHT = "readingLineHeight"
     const val KEY_PARAGRAPH_SPACING = "readingParagraphSpacing"
     const val DEFAULT_PARAGRAPH_SPACING = 0f
     const val MAX_PARAGRAPH_SPACING = 2f
+    const val KEY_VOLUME_PAGE_TURN = "readingVolumePageTurn"
+    const val DEFAULT_VOLUME_PAGE_TURN = false
+
+    fun volumeKeyPageAction(
+        enabled: Boolean,
+        keyCode: Int,
+        volumeUpCode: Int,
+        volumeDownCode: Int,
+    ): VolumeKeyPageAction = if (!enabled) {
+        VolumeKeyPageAction.NONE
+    } else {
+        when (keyCode) {
+            volumeUpCode -> VolumeKeyPageAction.PREVIOUS
+            volumeDownCode -> VolumeKeyPageAction.NEXT
+            else -> VolumeKeyPageAction.NONE
+        }
+    }
 
     fun clampParagraphSpacing(value: Float): Float =
         if (value.isFinite()) value.coerceIn(0f, MAX_PARAGRAPH_SPACING) else DEFAULT_PARAGRAPH_SPACING

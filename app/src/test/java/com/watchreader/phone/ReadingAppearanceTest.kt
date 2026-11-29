@@ -62,4 +62,29 @@ class ReadingAppearanceTest {
             assertEquals(option.key, ReadingAppearance.normalizeAnimation(option.key))
         }
     }
+
+    @Test
+    fun volumeKeyPageActionRespectsSettingAndMapsUpDown() {
+        assertFalse(ReadingAppearance.DEFAULT_VOLUME_PAGE_TURN)
+        assertEquals(
+            VolumeKeyPageAction.NONE,
+            ReadingAppearance.volumeKeyPageAction(false, 24, 24, 25),
+        )
+        assertEquals(
+            VolumeKeyPageAction.NONE,
+            ReadingAppearance.volumeKeyPageAction(false, 25, 24, 25),
+        )
+        assertEquals(
+            VolumeKeyPageAction.PREVIOUS,
+            ReadingAppearance.volumeKeyPageAction(true, 24, 24, 25),
+        )
+        assertEquals(
+            VolumeKeyPageAction.NEXT,
+            ReadingAppearance.volumeKeyPageAction(true, 25, 24, 25),
+        )
+        assertEquals(
+            VolumeKeyPageAction.NONE,
+            ReadingAppearance.volumeKeyPageAction(true, 4, 24, 25),
+        )
+    }
 }

@@ -6,6 +6,7 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Bitmap
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -223,6 +224,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
     private var paragraphSpacing by mutableStateOf(ReadingAppearance.DEFAULT_PARAGRAPH_SPACING)
     private var readingTheme by mutableStateOf(ReadingAppearance.DEFAULT_THEME)
     private var pageAnimation by mutableStateOf(ReadingAppearance.DEFAULT_ANIMATION)
+    private var volumePageTurn by mutableStateOf(ReadingAppearance.DEFAULT_VOLUME_PAGE_TURN)
     private var formattingDisplay = false
     private var displayAnchor = 0
     private var restoringReader = false
@@ -1223,6 +1225,11 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                 pageAnimation = ReadingAppearance.normalizeAnimation(requested)
                 prefs.edit().putString(ReadingAppearance.KEY_ANIMATION, pageAnimation).apply()
             },
+            volumePageTurn = volumePageTurn,
+            onVolumePageTurn = { enabled ->
+                volumePageTurn = enabled
+                prefs.edit().putBoolean(ReadingAppearance.KEY_VOLUME_PAGE_TURN, enabled).apply()
+            },
             onBack = { nav.pop() },
         )
     }
@@ -2153,6 +2160,29 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
         paragraphSpacing = ReadingAppearance.clampParagraphSpacing(prefs.getFloat(ReadingAppearance.KEY_PARAGRAPH_SPACING, ReadingAppearance.DEFAULT_PARAGRAPH_SPACING))
         readingTheme = ReadingAppearance.normalizeTheme(prefs.getString(ReadingAppearance.KEY_THEME, ReadingAppearance.DEFAULT_THEME))
         pageAnimation = ReadingAppearance.normalizeAnimation(prefs.getString(ReadingAppearance.KEY_ANIMATION, ReadingAppearance.DEFAULT_ANIMATION))
+        volumePageTurn = prefs.getBoolean(ReadingAppearance.KEY_VOLUME_PAGE_TURN, ReadingAppearance.DEFAULT_VOLUME_PAGE_TURN)
+    }
+
+    internal fun handleVolumeKeyEvent(event: KeyEvent): Boolean {
+        if (currentRoute != RouteReader || showToc || chapterLoading || chapter == null || chapterBook == null) {
+            return false
+        }
+        val enabled = prefs.getBoolean(
+            ReadingAppearance.KEY_VOLUME_PAGE_TURN,
+            ReadingAppearance.DEFAULT_VOLUME_PAGE_TURN,
+        )
+        if (enabled != volumePageTurn) volumePageTurn = enabled
+        val action = ReadingAppearance.volumeKeyPageAction(
+            enabled = enabled,
+            keyCode = event.keyCode,
+            volumeUpCode = KeyEvent.KEYCODE_VOLUME_UP,
+            volumeDownCode = KeyEvent.KEYCODE_VOLUME_DOWN,
+        )
+        if (action == VolumeKeyPageAction.NONE) return false
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            currentReader?.turnPage(action == VolumeKeyPageAction.NEXT, true)
+        }
+        return true
     }
 
     private fun beginDisplayFormatting() {

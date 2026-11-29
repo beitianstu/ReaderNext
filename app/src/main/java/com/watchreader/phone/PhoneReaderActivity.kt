@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -41,6 +42,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import ui.feice.mochi.basic.MochiBarButton
@@ -95,6 +97,9 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
     private var paragraphSpacingState by mutableFloatStateOf(ReadingAppearance.DEFAULT_PARAGRAPH_SPACING)
     private var readingThemeState by mutableStateOf(ReadingAppearance.DEFAULT_THEME)
     private var pageAnimationState by mutableStateOf(ReadingAppearance.DEFAULT_ANIMATION)
+    private var volumePageTurnState by mutableStateOf(ReadingAppearance.DEFAULT_VOLUME_PAGE_TURN)
+    private var currentRoute by mutableStateOf(RouteRead)
+    private var tocVisible by mutableStateOf(false)
     private var pageTurnSerial by mutableIntStateOf(0)
     private var pageTurnForward by mutableStateOf(true)
     private var lastAnimatedPage = -1
@@ -131,6 +136,10 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
         )
         pageAnimationState = ReadingAppearance.normalizeAnimation(
             prefs.getString(ReadingAppearance.KEY_ANIMATION, ReadingAppearance.DEFAULT_ANIMATION),
+        )
+        volumePageTurnState = prefs.getBoolean(
+            ReadingAppearance.KEY_VOLUME_PAGE_TURN,
+            ReadingAppearance.DEFAULT_VOLUME_PAGE_TURN,
         )
 
         val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
@@ -195,10 +204,14 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
         }
 
         LaunchedEffect(nav.current) {
+            currentRoute = nav.current
             if (nav.current != RouteDisplay) endDisplayFormatting()
         }
+        LaunchedEffect(showToc) {
+            tocVisible = showToc
+        }
 
-        MochiNavHost(nav, Modifier.fillMaxSize()) { route ->
+        MochiNavHost(nav, Modifier.fillMaxSize(), windowGlass = false) { route ->
             when (route) {
                 RouteRead -> ReaderPage(
                     title = bookTitle.ifEmpty { "阅读" },
@@ -217,7 +230,7 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
                     onSeek = { nav.push(RouteSeek) },
                     onPrevPage = { reader.turnPage(false, true) },
                     onNextPage = { reader.turnPage(true, true) },
-                    readerContent = {
+                    readerContent = { contentTop ->
                         ReaderPageTurn(
                             pageSerial = pageTurnSerial,
                             forward = pageTurnForward,
@@ -225,7 +238,8 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
                             enabled = nav.current == RouteRead,
                         ) {
                             androidx.compose.ui.viewinterop.AndroidView(
-                                factory = { reader },
+                                factory = { reader.apply { setPhoneContentInsets(contentTop, 30f) } },
+                                update = { it.setPhoneContentInsets(contentTop, 30f) },
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }
@@ -335,6 +349,13 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
                             prefs.edit().putString(ReadingAppearance.KEY_ANIMATION, next).apply()
                         }
                     },
+                    volumePageTurn = volumePageTurnState,
+                    onVolumePageTurn = { enabled ->
+                        if (enabled != volumePageTurnState) {
+                            volumePageTurnState = enabled
+                            prefs.edit().putBoolean(ReadingAppearance.KEY_VOLUME_PAGE_TURN, enabled).apply()
+                        }
+                    },
                     onBack = { nav.pop() },
                 )
 
@@ -355,6 +376,34 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
         ReaderChapterSheet(showToc, bookTitle, titles, currentChapterIndex(offsets),
             onPick = { index -> offsets.getOrNull(index)?.let { reader.seekTo(it) } },
             onDismiss = { showToc = false })
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::prefs.isInitialized) {
+            volumePageTurnState = prefs.getBoolean(
+                ReadingAppearance.KEY_VOLUME_PAGE_TURN,
+                ReadingAppearance.DEFAULT_VOLUME_PAGE_TURN,
+            )
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (currentRoute == RouteRead && !loading && loadError == null && !tocVisible && ::reader.isInitialized) {
+            val action = ReadingAppearance.volumeKeyPageAction(
+                enabled = volumePageTurnState,
+                keyCode = event.keyCode,
+                volumeUpCode = KeyEvent.KEYCODE_VOLUME_UP,
+                volumeDownCode = KeyEvent.KEYCODE_VOLUME_DOWN,
+            )
+            if (action != VolumeKeyPageAction.NONE) {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    reader.turnPage(action == VolumeKeyPageAction.NEXT, true)
+                }
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     private fun subtitleText(): String {
@@ -419,8 +468,13 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
             loadError = null
             try {
                 val dir = PhoneLibrary.indexDir(this@PhoneReaderActivity)
-                val opened = withContext(Dispatchers.IO) {
-                    BookCache.open(file, dir) { phase ->
+                val opened = runInterruptible(Dispatchers.IO) {
+                    val source = if (BookFormat.fromName(file.name) == BookFormat.EPUB) {
+                        EpubText.cachedFile(file, dir) {
+                            runOnUiThread { if (!destroyed) loadPhase = "正在整理 EPUB…" }
+                        }
+                    } else file
+                    BookCache.open(source, dir) { phase ->
                         val text = if (phase == Book.LoadPhase.BUILD_INDEX) "正在建立索引…" else "正在加载…"
                         runOnUiThread { if (!destroyed) loadPhase = text }
                     }
@@ -428,7 +482,7 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
                 if (destroyed) return@launch
                 book = opened
                 reader.setPageCacheDir(dir)
-                bookTitle = opened.title.ifEmpty { file.name }
+                bookTitle = Book.parseName(file.name)[0].ifEmpty { file.name }
                 val offset = ReadingRules.clampOffset(prefs.getInt(offsetKey(), 0), opened.charCount())
                 lastOffset = offset
                 lastTimestamp = prefs.getLong(timestampKey(), 0)

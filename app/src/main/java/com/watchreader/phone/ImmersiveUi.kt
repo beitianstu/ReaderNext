@@ -18,8 +18,11 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -57,7 +60,6 @@ import ui.feice.mochi.anim.mochiReduceMotion
 import ui.feice.mochi.effect.glass.MochiGlassSurface
 import ui.feice.mochi.effect.glass.mochiBackdropSource
 import ui.feice.mochi.effect.glass.rememberMochiBarBackdrop
-import ui.feice.mochi.navigation.mochiScrollEdgeFade
 import ui.feice.mochi.list.MochiListCard
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.navigation.MochiTitleBar
@@ -187,16 +189,24 @@ internal fun ReaderPage(
     }
     val exiting by remember { derivedStateOf { progress.value > 0.001f } }
     val showChrome = controlsVisible || exiting
-    val readerBackdrop = if (showChrome && MochiTheme.materials.bar != null) rememberMochiBarBackdrop(readingBackground) else null
+    val barMaterial = MochiTheme.materials.bar
+    // 玻璃模式下稳定复用 backdrop，避免每次展开浮层时现建未录制图层导致首帧发黑。
+    val readerBackdrop = if (barMaterial != null) rememberMochiBarBackdrop(readingBackground) else null
     Box(Modifier.fillMaxSize().background(readingBackground).blockNavHorizontalSwipeBack()) {
         // Measure even when chrome is open. Create the view with final insets, preserving chapter-end entry.
-        if (measuredHeaderPx > 0) Box(Modifier.fillMaxSize().mochiBackdropSource(readerBackdrop)) {
+        if (measuredHeaderPx > 0) Box(
+            Modifier.fillMaxSize().then(
+                if (readerBackdrop != null) Modifier.mochiBackdropSource(readerBackdrop) else Modifier,
+            ),
+        ) {
             readerContent(contentTop)
         }
         ReadingInfo(passiveTitle, readingProgress, readingPalette, visible = !controlsVisible,
             onHeaderHeight = { measuredHeaderPx = it })
         if (showChrome) ReaderEdgeChrome(top = true, progress = { progress.value }) {
             MochiTitleBar(title, subtitle = subtitle,
+                background = if (barMaterial != null) readingBackground else MochiDefaults.groupedBackground(),
+                backgroundProgress = if (barMaterial != null) ({ progress.value.coerceIn(0f, 1f) }) else ({ 1f }),
                 backdrop = readerBackdrop,
                 navigationIcon = onBack?.let { action ->
                     {
@@ -209,23 +219,77 @@ internal fun ReaderPage(
                 },
                 actions = { MochiBarButton("目录", onClick = onToc) })
         }
+        if (showChrome && barMaterial != null) {
+            // 底部渐隐遮罩直接绘制在无 graphicsLayer 的独立层上，避免离屏 saveLayer 与 LiquidGlass 叠加发黑。
+            Box(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .height(148.dp)
+                    .drawBehind {
+                        val fraction = progress.value.coerceIn(0f, 1f)
+                        if (fraction > 0f) {
+                            drawRect(
+                                Brush.verticalGradient(
+                                    colors = listOf(
+                                        readingBackground.copy(alpha = 0f),
+                                        readingBackground.copy(alpha = 0.88f * fraction),
+                                    ),
+                                ),
+                            )
+                        }
+                    },
+            )
+        }
         if (showChrome) ReaderEdgeChrome(top = false, progress = { progress.value }) {
-            val panel: @Composable () -> Unit = {
-                Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (barMaterial != null) {
+                MochiGlassSurface(
+                    material = barMaterial,
+                    backdrop = readerBackdrop,
+                    cornerRadius = 28.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Column(
+                        Modifier.fillMaxWidth().padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        QuickPageSwipeBar(onPrevPage = onPrevPage, onNextPage = onNextPage)
+                        FlowRow(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            MochiBarButton("阅读设置", onClick = onDisplay)
+                            MochiBarButton("进度", onClick = onSeek)
+                            bottomExtraActions?.invoke()
+                        }
+                    }
+                }
+            } else {
+                // 纯色模式保留原有全宽实色弹出菜单面板。
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(MochiDefaults.groupedBackground())
+                        .navigationBarsPadding()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     QuickPageSwipeBar(onPrevPage = onPrevPage, onNextPage = onNextPage)
-                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         MochiBarButton("阅读设置", onClick = onDisplay)
                         MochiBarButton("进度", onClick = onSeek)
                         bottomExtraActions?.invoke()
                     }
                 }
-            }
-            Box(Modifier.fillMaxWidth().mochiScrollEdgeFade(readingBackground, bottom = true)) {
-                MochiGlassSurface(material = MochiTheme.materials.bar, backdrop = readerBackdrop,
-                    cornerRadius = 28.dp,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)) { panel() }
             }
         }
         overlay()
@@ -279,6 +343,8 @@ private fun BoxScope.ReaderEdgeChrome(top: Boolean, progress: () -> Float, conte
             // The layer already has its measured height on the first draw, including insets.
             translationY = (if (top) -size.height else size.height) * (1f - fraction)
             alpha = fraction.coerceIn(0f, 1f)
+            // 与 Mochi 内置动画一致使用 ModulateAlpha，避免 alpha<1 触发离屏 saveLayer 造成玻璃与遮罩发黑。
+            compositingStrategy = CompositingStrategy.ModulateAlpha
             clip = false
         }) { content() }
 }
