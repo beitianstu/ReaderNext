@@ -11,6 +11,11 @@ import org.junit.Test
 class ReadingAppearanceTest {
 
     @Test
+    fun exitSyncIsEnabledByDefault() {
+        assertTrue(ReadingAppearance.DEFAULT_AUTO_SYNC_ON_EXIT)
+    }
+
+    @Test
     fun lineHeightIsClampedToSupportedRange() {
         assertEquals(1.0f, ReadingAppearance.clampLineHeight(0.4f), 0.0001f)
         assertEquals(2.0f, ReadingAppearance.clampLineHeight(2.6f), 0.0001f)

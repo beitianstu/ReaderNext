@@ -31,6 +31,8 @@ internal object ReadingAppearance {
     const val MAX_PARAGRAPH_SPACING = 2f
     const val KEY_VOLUME_PAGE_TURN = "readingVolumePageTurn"
     const val DEFAULT_VOLUME_PAGE_TURN = false
+    const val KEY_AUTO_SYNC_ON_EXIT = "readingAutoSyncOnExit"
+    const val DEFAULT_AUTO_SYNC_ON_EXIT = true
 
     fun volumeKeyPageAction(
         enabled: Boolean,

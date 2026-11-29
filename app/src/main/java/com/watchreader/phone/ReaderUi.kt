@@ -119,6 +119,8 @@ internal fun ReaderDisplayPage(
     onParagraphSpacing: ((Float) -> Unit)? = null,
     volumePageTurn: Boolean = ReadingAppearance.DEFAULT_VOLUME_PAGE_TURN,
     onVolumePageTurn: ((Boolean) -> Unit)? = null,
+    autoSyncOnExit: Boolean = ReadingAppearance.DEFAULT_AUTO_SYNC_ON_EXIT,
+    onAutoSyncOnExit: ((Boolean) -> Unit)? = null,
 ) {
     val families = remember {
         listOf(
@@ -177,6 +179,7 @@ internal fun ReaderDisplayPage(
                 )
             }
         }
+        if (onAutoSyncOnExit != null) ReaderSyncSection(autoSyncOnExit, onAutoSyncOnExit)
         MochiListSection(
             header = "字体",
             footer = "选择正文字体，阅读位置会保留。",
@@ -195,6 +198,19 @@ internal fun ReaderDisplayPage(
         ) {
             MochiListRow("返回阅读", chevron = true, onClick = onBack)
         }
+    }
+}
+
+@Composable
+internal fun ReaderSyncSection(enabled: Boolean, onChange: (Boolean) -> Unit) {
+    MochiListSection(
+        header = "同步",
+        footer = "开启后，退出阅读界面或切后台时自动将番茄阅读进度同步到云端。",
+    ) {
+        MochiListRow(
+            title = "退出阅读自动同步",
+            trailing = { MochiSwitch(checked = enabled, onCheckedChange = onChange) },
+        )
     }
 }
 

@@ -15,6 +15,7 @@ public final class RemotePluginClient implements ReaderPlugin,AutoCloseable {
     private final Context context;private volatile boolean loggedIn;private volatile String scope="unconnected";
     private ContentProviderClient session;private boolean closed;private volatile boolean batchProgress;
     private volatile int chapterThreads=4;
+    private volatile boolean supportsCommentCounts;
     private volatile java.util.concurrent.Semaphore chapterSlots=new java.util.concurrent.Semaphore(4,true);
     public RemotePluginClient(Context context){this.context=context.getApplicationContext();}
     public String id(){return "fanqie";}
@@ -34,9 +35,37 @@ public final class RemotePluginClient implements ReaderPlugin,AutoCloseable {
         }catch(android.os.DeadObjectException|FileNotFoundException e){discardSession(connection);throw new IOException("番茄插件连接已中断，请从主程序重新打开插件",e);}
         catch(android.os.OperationCanceledException|IllegalArgumentException e){throw new IOException("番茄插件连接已中断，请重新打开书架",e);}
     }
-    public void refresh()throws Exception {JSONObject status=(JSONObject)rpc("hello",new JSONObject());if(status.optInt("protocol")!=PluginWire.VERSION)throw new IOException("番茄插件接口版本不兼容");loggedIn=status.getBoolean("logged_in");scope=status.getString("scope");batchProgress=status.optBoolean("progress_batch",false);int capacity=Math.max(1,Math.min(64,status.optInt("chapter_threads",4)));if(capacity!=chapterThreads){chapterSlots=new java.util.concurrent.Semaphore(capacity,true);chapterThreads=capacity;}}
+    public void refresh()throws Exception {JSONObject status=(JSONObject)rpc("hello",new JSONObject());if(status.optInt("protocol")!=PluginWire.VERSION)throw new IOException("番茄插件接口版本不兼容");loggedIn=status.getBoolean("logged_in");scope=status.getString("scope");batchProgress=status.optBoolean("progress_batch",false);supportsCommentCounts=status.optBoolean("comment_counts",false);int capacity=Math.max(1,Math.min(64,status.optInt("chapter_threads",4)));if(capacity!=chapterThreads){chapterSlots=new java.util.concurrent.Semaphore(capacity,true);chapterThreads=capacity;}}
     public int maxChapterThreads(){return chapterThreads;}
     public boolean supportsBatchProgress(){return batchProgress;}
+    public boolean supportsCommentCounts(){return supportsCommentCounts;}
+    @Override public Map<Integer, Integer> commentCounts(ChapterContent chapter) throws Exception {
+        if (!supportsCommentCounts || chapter == null) return Collections.emptyMap();
+        JSONObject target = new JSONObject().put("book_id", chapter.bookId).put("item_id", chapter.itemId)
+                .put("version", chapter.version);
+        JSONObject rows;
+        try {
+            rows = (JSONObject) rpc("comment_counts", new JSONObject().put("chapter", target));
+        } catch (IOException error) {
+            if ("Unknown plugin operation".equalsIgnoreCase(error.getMessage())
+                    || "Unknown method".equalsIgnoreCase(error.getMessage())) {
+                supportsCommentCounts = false;
+                return Collections.emptyMap();
+            }
+            // Older providers sanitize unknown-operation errors. Recheck after a plugin downgrade.
+            if ("番茄插件请求失败，请检查网络或账号".equals(error.getMessage())) {
+                refresh();
+                if (!supportsCommentCounts) return Collections.emptyMap();
+            }
+            throw error;
+        }
+        Map<Integer, Integer> counts = new LinkedHashMap<>();
+        for (Iterator<String> keys = rows.keys(); keys.hasNext();) {
+            String key = keys.next();
+            counts.put(Integer.parseInt(key), rows.getInt(key));
+        }
+        return counts;
+    }
     @Override public Map<String,ReadingProgress> readProgressBatch(List<String> books)throws Exception {
         if(!batchProgress)return ReaderPlugin.super.readProgressBatch(books);
         JSONArray ids=new JSONArray();for(String id:books)ids.put(id);

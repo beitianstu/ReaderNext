@@ -136,6 +136,33 @@ public final class FanqiePlugin implements ReaderPlugin {
     }
     static List<Paragraph> parseParagraphs(String html){List<Paragraph> result=new ArrayList<>();Matcher m=Pattern.compile("<p\\b([^>]*)>(.*?)</p>",Pattern.CASE_INSENSITIVE|Pattern.DOTALL).matcher(html);while(m.find()){Matcher idx=Pattern.compile("\\bidx\\s*=\\s*[\"']?(\\d+)",Pattern.CASE_INSENSITIVE).matcher(m.group(1));int index=idx.find()?Integer.parseInt(idx.group(1)):-1;String text=plain(m.group(2));if(!text.trim().isEmpty())result.add(new Paragraph(index,text));}return result;}
     static String plain(String html){return Html.fromHtml(html,Html.FROM_HTML_MODE_LEGACY).toString().trim();}
+    @Override public Map<Integer, Integer> commentCounts(ChapterContent chapter) throws Exception {
+        if (chapter == null || chapter.bookId == null || !chapter.bookId.matches("[0-9]+")
+                || chapter.itemId == null || !chapter.itemId.matches("[0-9]+")
+                || chapter.version == null || chapter.version.trim().isEmpty()) return Collections.emptyMap();
+        return parseCommentCounts(appData("/reading/ugc/idea/list/v/", params("book_id", chapter.bookId,
+                "item_id", chapter.itemId, "item_version", chapter.version), null));
+    }
+
+    static Map<Integer, Integer> parseCommentCounts(JSONObject data) {
+        JSONObject ideas = data == null ? null : data.optJSONObject("idea_data");
+        if (ideas == null) return Collections.emptyMap();
+        Map<Integer, Integer> counts = new LinkedHashMap<>();
+        for (Iterator<String> keys = ideas.keys(); keys.hasNext();) {
+            String key = keys.next();
+            JSONObject idea = ideas.optJSONObject(key);
+            if (idea == null || key.isEmpty() || key.charAt(0) < '0' || key.charAt(0) > '9') continue;
+            try {
+                int index = Integer.parseInt(key);
+                int count = Integer.parseInt(idea.optString("idea_count"));
+                if (count > 0) counts.put(index, count);
+            } catch (NumberFormatException ignored) {
+                // Malformed or out-of-range entries do not invalidate other paragraphs.
+            }
+        }
+        return counts;
+    }
+
     public Page<Comment> comments(ChapterContent chapter,Paragraph para,String cursor)throws Exception {
         validateTarget(chapter,para);JSONObject d=appData("/reading/ugc/idea/comment_list/v/",params("book_id",chapter.bookId,"item_id",chapter.itemId,"item_version",chapter.version,"para_index",Integer.toString(para.index),"count","15","offset",cursor.isEmpty()?"0":cursor,"query_type","0","sort","1"),null);
         List<Comment> comments=new ArrayList<>();JSONArray a=array(d,"comments");for(int i=0;i<a.length();i++){JSONObject c=a.getJSONObject(i);comments.add(new Comment(c.optString("comment_id"),object(c,"user_info").optString("user_name","读者"),c.optString("text")));}return new Page<>(comments,d.optString("next_offset"),truth(d.opt("has_more")));

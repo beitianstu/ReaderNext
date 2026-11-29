@@ -9,6 +9,9 @@ public interface ReaderPlugin {
     Page<BookInfo> search(String keyword,String cursor)throws Exception;
     List<ChapterInfo> directory(String bookId)throws Exception;
     ChapterContent chapter(String bookId,ChapterInfo chapter)throws Exception;
+    default java.util.Map<Integer, Integer> commentCounts(ChapterContent chapter) throws Exception {
+        return java.util.Collections.emptyMap();
+    }
     Page<Comment> comments(ChapterContent chapter,Paragraph paragraph,String cursor)throws Exception;
     String publish(ChapterContent chapter,Paragraph paragraph,String text)throws Exception;
     default ReadingProgress readProgress(String bookId)throws Exception {return null;}

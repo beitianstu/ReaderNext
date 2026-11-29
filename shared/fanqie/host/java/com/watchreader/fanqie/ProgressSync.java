@@ -29,9 +29,11 @@ public final class ProgressSync {
         ReadingProgress snapshot=store.get(book);if(snapshot==null||!snapshot.dirty)return Result.NONE;
         ReadingProgress remote=client.read(book),current=store.get(book);
         if(!snapshot.same(current))return Result.DEFERRED;
-        if(remote!=null&&remote.timestamp>snapshot.timestamp){store.replace(snapshot,remote.clean());return Result.REMOTE_NEWER;}
+        if(remote!=null&&remote.timestamp>snapshot.timestamp){
+            return store.replace(snapshot,remote.clean()) ? Result.REMOTE_NEWER : Result.DEFERRED;
+        }
         client.upload(snapshot);
         // An acknowledgement for an old page never clears a newer unsent page.
-        store.replace(snapshot,snapshot.clean());return Result.SENT;
+        return store.replace(snapshot,snapshot.clean()) ? Result.SENT : Result.DEFERRED;
     }
 }

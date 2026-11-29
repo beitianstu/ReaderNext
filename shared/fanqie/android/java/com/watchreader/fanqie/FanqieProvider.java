@@ -46,7 +46,7 @@ public final class FanqieProvider extends ContentProvider {
         return pipe[0];
     }
     private Object dispatch(FanqiePlugin source,String method,JSONObject q)throws Exception {
-        if(method.equals("hello"))return new JSONObject().put("protocol",PluginWire.VERSION).put("logged_in",source.loggedIn()).put("scope",source.accountScope()).put("progress_batch",true).put("chapter_threads",chapterThreads);
+        if(method.equals("hello"))return new JSONObject().put("protocol",PluginWire.VERSION).put("logged_in",source.loggedIn()).put("scope",source.accountScope()).put("progress_batch",true).put("comment_counts",true).put("chapter_threads",chapterThreads);
         if(method.equals("legacy_progress")){JSONArray result=new JSONArray();for(Object value:getContext().getSharedPreferences("fanqie.progress.v1."+source.accountScope(),0).getAll().values())if(value instanceof String){try{result.put(PluginWire.progress(PluginWire.progress(new JSONObject((String)value))));}catch(Exception ignored){}}return result;}
         if(method.equals("groups")){JSONArray a=new JSONArray();for(ShelfGroup g:source.shelfGroups())a.put(new JSONObject().put("id",g.id).put("name",g.name).put("count",g.count));return a;}
         if(method.equals("shelf")||method.equals("search")){Page<BookInfo> page=method.equals("shelf")?source.bookshelf(q.optString("group"),q.optString("cursor")):source.search(q.getString("keyword"),q.optString("cursor"));JSONArray a=new JSONArray();for(BookInfo b:page.items)a.put(PluginWire.book(b));return new JSONObject().put("items",a).put("next",page.next).put("more",page.more);}
@@ -56,6 +56,16 @@ public final class FanqieProvider extends ContentProvider {
         if(method.equals("progress")){ReadingProgress p=source.readProgress(q.getString("book"));return p==null?JSONObject.NULL:PluginWire.progress(p);}
         if(method.equals("progress_batch")){JSONArray ids=q.getJSONArray("books");if(ids.length()>20)throw new IllegalArgumentException("Too many books");List<String> books=new ArrayList<>();for(int i=0;i<ids.length();i++)books.add(ids.getString(i));JSONArray rows=new JSONArray();for(ReadingProgress p:source.readProgressBatch(books).values())rows.put(PluginWire.progress(p));return rows;}
         if(method.equals("upload")){source.uploadProgress(PluginWire.progress(q.getJSONObject("progress")));return true;}
+        if (method.equals("comment_counts")) {
+            JSONObject value = q.getJSONObject("chapter");
+            ChapterContent chapter = new ChapterContent(value.optString("book_id"), value.optString("item_id"),
+                    "", value.optString("version"), Collections.emptyList());
+            JSONObject counts = new JSONObject();
+            for (Map.Entry<Integer, Integer> entry : source.commentCounts(chapter).entrySet()) {
+                counts.put(entry.getKey().toString(), entry.getValue().intValue());
+            }
+            return counts;
+        }
         if(method.equals("comments")||method.equals("publish")){ChapterContent chapter=PluginWire.content(q.getJSONObject("chapter"));if(chapter.paragraphs.size()!=1)throw new IllegalArgumentException("Expected one target paragraph");Paragraph paragraph=chapter.paragraphs.get(0);
             if(method.equals("publish"))return source.publish(chapter,paragraph,q.getString("text"));
             Page<Comment> page=source.comments(chapter,paragraph,q.optString("cursor"));JSONArray a=new JSONArray();for(Comment c:page.items)a.put(new JSONObject().put("id",c.id).put("author",c.author).put("text",c.text));return new JSONObject().put("items",a).put("next",page.next).put("more",page.more);

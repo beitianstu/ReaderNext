@@ -40,6 +40,7 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runInterruptible
@@ -98,6 +99,7 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
     private var readingThemeState by mutableStateOf(ReadingAppearance.DEFAULT_THEME)
     private var pageAnimationState by mutableStateOf(ReadingAppearance.DEFAULT_ANIMATION)
     private var volumePageTurnState by mutableStateOf(ReadingAppearance.DEFAULT_VOLUME_PAGE_TURN)
+    private var autoSyncOnExit by mutableStateOf(ReadingAppearance.DEFAULT_AUTO_SYNC_ON_EXIT)
     private var currentRoute by mutableStateOf(RouteRead)
     private var tocVisible by mutableStateOf(false)
     private var pageTurnSerial by mutableIntStateOf(0)
@@ -111,19 +113,31 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
 
     private var sourceClient: RemotePluginClient? = null
     private var downloaded: DownloadedReading? = null
+    private var autoConnectJob: Job? = null
+    private val syncPreferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { source, key ->
+        if (key == ReadingAppearance.KEY_AUTO_SYNC_ON_EXIT) {
+            autoSyncOnExit = source.getBoolean(key, ReadingAppearance.DEFAULT_AUTO_SYNC_ON_EXIT)
+            if (autoSyncOnExit) autoConnectSource() else {
+                autoConnectJob?.cancel()
+                detachDownloaded()
+            }
+        }
+    }
 
     private val pluginLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode != Activity.RESULT_OK) {
             sourceStatus = "插件未连接，本地进度已保留"
             return@registerForActivityResult
         }
-        connectSource()
+        sourceClient?.let { connectSource(it, silent = false) }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         mochiEnableEdgeToEdge()
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences(PhoneLibrary.PREFS, Context.MODE_PRIVATE)
+        autoSyncOnExit = prefs.getBoolean(ReadingAppearance.KEY_AUTO_SYNC_ON_EXIT, ReadingAppearance.DEFAULT_AUTO_SYNC_ON_EXIT)
+        prefs.registerOnSharedPreferenceChangeListener(syncPreferenceListener)
         PhoneLibrary.ensurePhoneFontSize(this)
         fontState = ReadingRules.clampFontSize(prefs.getInt(PhoneLibrary.FONT_SIZE, ReadingRules.DEFAULT_PHONE_FONT_SIZE))
         familyState = prefs.getString("fontFamily", "sans-serif") ?: "sans-serif"
@@ -350,6 +364,8 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
                         }
                     },
                     volumePageTurn = volumePageTurnState,
+                    autoSyncOnExit = autoSyncOnExit,
+                    onAutoSyncOnExit = { prefs.edit().putBoolean(ReadingAppearance.KEY_AUTO_SYNC_ON_EXIT, it).apply() },
                     onVolumePageTurn = { enabled ->
                         if (enabled != volumePageTurnState) {
                             volumePageTurnState = enabled
@@ -491,7 +507,10 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
                 reader.restoreTo(offset)
                 loading = false
                 tocVersion++
-                if (isSourceBook()) sourceStatus = "可连接番茄同步"
+                if (isSourceBook()) {
+                    sourceStatus = "可连接番茄同步"
+                    if (autoSyncOnExit) autoConnectSource()
+                }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 loading = false
@@ -511,6 +530,7 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
 
     private fun requestSource() {
         if (book == null) return
+        autoConnectJob?.cancel()
         if (downloaded != null) {
             downloaded?.synchronize(true)
             sourceStatus = "正在同步…"
@@ -524,17 +544,22 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
         }
     }
 
-    private fun connectSource() {
-        val client = sourceClient ?: return
-        val current = book ?: return
+    private fun autoConnectSource() {
+        if (book == null || !isSourceBook() || sourceClient != null || autoConnectJob?.isActive == true) return
+        autoConnectJob = connectSource(RemotePluginClient(this), silent = true)
+    }
+
+    private fun connectSource(client: RemotePluginClient, silent: Boolean): Job =
         scope.launch {
+            var attached = false
             try {
+                val current = book ?: return@launch
                 val accountScope = withContext(Dispatchers.IO) {
                     client.refresh()
                     if (!client.loggedIn()) throw IOException("插件未登录")
                     client.accountScope()
                 }
-                if (destroyed) return@launch
+                if (destroyed || downloaded != null || (silent && (!autoSyncOnExit || sourceClient != null))) return@launch
                 val reading = DownloadedReading(
                     this@PhoneReaderActivity,
                     current,
@@ -558,13 +583,25 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
                     },
                 )
                 downloaded = reading
+                sourceClient = client
+                attached = true
                 reading.synchronize(false)
                 sourceStatus = reading.status()
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                sourceStatus = "同步失败，本地进度已保留"
+                if (!silent) sourceStatus = "同步失败，本地进度已保留"
+            } finally {
+                if (!attached && downloaded == null && sourceClient === client) sourceClient = null
+                if (!attached && sourceClient !== client) runCatching { client.close() }
             }
         }
+
+    private fun detachDownloaded() {
+        val reading = downloaded ?: return
+        downloaded = null
+        sourceClient = null
+        reading.flushAndClose(false)
+        sourceStatus = "可连接番茄同步"
     }
 
     // ---------------- 进度 ----------------
@@ -614,7 +651,9 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
         if (moved) lastTimestamp = maxOf(System.currentTimeMillis(), lastTimestamp + 1)
         progressLoaded = true
         saveProgress()
-        if (moved) downloaded?.changed(charOffset, lastTimestamp)
+        if (moved) {
+            if (autoSyncOnExit) downloaded?.changed(charOffset, lastTimestamp) else detachDownloaded()
+        }
     }
 
     override fun onPageChanged(pageIndex: Int, pageCount: Int) {
@@ -639,7 +678,7 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
     override fun onPause() {
         super.onPause()
         saveProgress(sync = true)
-        downloaded?.flush()
+        if (autoSyncOnExit) downloaded?.flush()
         try {
             reader.flushPageIndex()
         } catch (t: Throwable) {
@@ -649,15 +688,16 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
 
     override fun onDestroy() {
         destroyed = true
+        prefs.unregisterOnSharedPreferenceChangeListener(syncPreferenceListener)
         saveProgress(sync = true)
         try {
             reader.flushPageIndex()
         } catch (t: Throwable) {
             // 同上
         }
-        downloaded?.flush()
-        downloaded?.close()
-        runCatching { sourceClient?.close() }
+        val reading = downloaded
+        if (reading != null) reading.flushAndClose(autoSyncOnExit)
+        else runCatching { sourceClient?.close() }
         scope.cancel()
         super.onDestroy()
     }

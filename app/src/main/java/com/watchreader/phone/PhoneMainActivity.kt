@@ -488,6 +488,9 @@ private fun SettingsPage(
         mutableStateOf(prefs.getBoolean(ReadingAppearance.KEY_VOLUME_PAGE_TURN, ReadingAppearance.DEFAULT_VOLUME_PAGE_TURN))
     }
     var confirmGlass by rememberSaveable { mutableStateOf(false) }
+    var autoSyncOnExit by remember {
+        mutableStateOf(prefs.getBoolean(ReadingAppearance.KEY_AUTO_SYNC_ON_EXIT, ReadingAppearance.DEFAULT_AUTO_SYNC_ON_EXIT))
+    }
     val themeReveal = LocalAppThemeReveal.current
     val chooseStyle: (String) -> Unit = { next ->
         themeReveal.crossfadeOrChange {
@@ -504,6 +507,7 @@ private fun SettingsPage(
                 ReadingAppearance.KEY_THEME -> readingTheme = ReadingAppearance.normalizeTheme(source.getString(ReadingAppearance.KEY_THEME, ReadingAppearance.DEFAULT_THEME))
                 AppAppearance.KEY_STYLE -> appStyle = AppAppearance.normalizeStyle(source.getString(AppAppearance.KEY_STYLE, AppAppearance.DEFAULT_STYLE))
                 AppAppearance.KEY_BLUR -> scrollBlur = source.getBoolean(AppAppearance.KEY_BLUR, AppAppearance.DEFAULT_BLUR)
+                ReadingAppearance.KEY_AUTO_SYNC_ON_EXIT -> autoSyncOnExit = source.getBoolean(key, ReadingAppearance.DEFAULT_AUTO_SYNC_ON_EXIT)
                 ReadingAppearance.KEY_VOLUME_PAGE_TURN -> volumePageTurn = source.getBoolean(ReadingAppearance.KEY_VOLUME_PAGE_TURN, ReadingAppearance.DEFAULT_VOLUME_PAGE_TURN)
             }
         }
@@ -606,6 +610,11 @@ private fun SettingsPage(
                 }
             }
             item("settings-2") {
+                ReaderSyncSection(autoSyncOnExit) { enabled ->
+                    prefs.edit().putBoolean(ReadingAppearance.KEY_AUTO_SYNC_ON_EXIT, enabled).apply()
+                }
+            }
+            item("settings-library") {
                 MochiListSection(
                     header = "书库",
                     footer = "卸载 App 会删除私有书库里的书，重要文件请保留原文件。",

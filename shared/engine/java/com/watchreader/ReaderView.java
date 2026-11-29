@@ -3,6 +3,8 @@ package com.watchreader;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
 import android.text.TextPaint;
 import android.text.TextUtils;
 import android.view.MotionEvent;
@@ -10,7 +12,10 @@ import android.view.View;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 阅读视图：自绘。
@@ -39,6 +44,9 @@ public class ReaderView extends View {
          * 默认空实现，手表不实现也不受影响。
          */
         default void onChromeToggleRequested() {}
+
+        /** 手机端点击某段末尾的段评气泡按钮（默认空实现，手表与普通本地书不受影响）。 */
+        default void onParagraphCommentRequested(int paragraphIndex) {}
 
         /** Online sources may supply adjacent chapters; local TXT already contains the full book. */
         default void onChapterBoundary(boolean forward) {}
@@ -73,6 +81,14 @@ public class ReaderView extends View {
     private final TextPaint chapterTitlePaint = new TextPaint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
     private final Paint barPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint footerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint badgeStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint badgeFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint badgeTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
+    private final Path badgePath = new Path();
+    private final RectF badgeBody = new RectF();
+    private final ArrayList<ParagraphBadgeLayout.Badge> badges = new ArrayList<>();
+    private int[] lineParagraphIndices;
+    private Map<Integer, Integer> paragraphCommentCounts = Collections.emptyMap();
 
     /**
      * 方向定标诊断：记录"原始滚动值 → 判定方向 → 实际翻页"。
@@ -197,6 +213,10 @@ public class ReaderView extends View {
         barPaint.setTextSize(20f);
         footerPaint.setColor(FOOTER_TEXT);
         footerPaint.setTextSize(20f);
+        badgeStrokePaint.setStyle(Paint.Style.STROKE);
+        badgeStrokePaint.setStrokeJoin(Paint.Join.ROUND);
+        badgeTextPaint.setTextAlign(Paint.Align.CENTER);
+        badgeTextPaint.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         applyFontMetrics();
 
         // 旋转表冠（物理滚轮）会作为"通用运动事件"派发给当前有焦点的 View，
@@ -345,6 +365,9 @@ public class ReaderView extends View {
     public void setBook(Book book) {
         resetPageCount();
         this.book = book;
+        lineParagraphIndices = null;
+        paragraphCommentCounts = Collections.emptyMap();
+        badges.clear();
         this.pendingStart = -1;
         this.pendingEnd = false;
         this.ready = false;
@@ -355,6 +378,20 @@ public class ReaderView extends View {
         this.pageMap = null;
         this.lastReportedOffset = -1;
         requestLayout();
+        invalidate();
+    }
+
+    /** 在 setBook 之后传入逻辑行到段落的映射；null 关闭入口。 */
+    public void setParagraphComments(int[] lineParagraphIndices, Map<Integer, Integer> counts) {
+        this.lineParagraphIndices = lineParagraphIndices == null ? null : lineParagraphIndices.clone();
+        badges.clear();
+        updateParagraphCommentCounts(counts);
+    }
+
+    /** 替换本章计数快照，缺少的段落显示加号。 */
+    public void updateParagraphCommentCounts(Map<Integer, Integer> counts) {
+        paragraphCommentCounts = lineParagraphIndices == null || counts == null || counts.isEmpty()
+                ? Collections.emptyMap() : new HashMap<>(counts);
         invalidate();
     }
 
@@ -770,6 +807,7 @@ public class ReaderView extends View {
             Paginator.Page page = Paginator.paginateAt(book, bodyPaint, startChar,
                     (int) textWidth, (int) textHeight, lineSpacingAdd, chapterDecoration(), paragraphSpacingPixels());
             current = page;
+            badges.clear();
             if (exactPages < 0) estimatedPages = Paginator.estimatePageCount(book, bodyPaint,
                     (int) textWidth, (int) textHeight, lineSpacingAdd, chapterDecoration());
 
@@ -939,6 +977,7 @@ public class ReaderView extends View {
             baseline += current.topRows * lineHeight;
         }
         String[] texts = current.lineTexts;
+        int badgeCount = 0;
         for (int i = 0; i < texts.length; i++) {
             String line = texts[i];
             if (line.length() > 0) {
@@ -946,10 +985,27 @@ public class ReaderView extends View {
                 float measured = bodyPaint.measureText(line);
                 bodyPaint.setTextScaleX(measured > textWidth && measured > 0
                         ? Math.max(0.85f, textWidth / measured) : 1f);
-                canvas.drawText(line, textLeft, baseline + (current.lineTops == null ? i * lineHeight : current.lineTops[i]), bodyPaint);
+                float rowBaseline = baseline + (current.lineTops == null ? i * lineHeight : current.lineTops[i]);
+                if (lineParagraphIndices != null) {
+                    int rowStart = current.lineStarts[i];
+                    int logicalLine = Paginator.lineWithChar(book, rowStart);
+                    if (logicalLine < lineParagraphIndices.length && lineParagraphIndices[logicalLine] >= 0
+                            && rowStart + line.length() >= book.index[logicalLine][1]) {
+                        int paragraphIndex = lineParagraphIndices[logicalLine];
+                        float drawnWidth = measured * bodyPaint.getTextScaleX();
+                        ParagraphBadgeLayout.Badge badge = drawParagraphBadge(canvas, badgeCount++, paragraphIndex,
+                                drawnWidth, rowBaseline, fm);
+                        // 右缘钳位可能使气泡压住末字，仅收窄本行绘制，不改变分页或字符偏移。
+                        if (badge.availableLineWidth > 0f && badge.availableLineWidth < drawnWidth) {
+                            bodyPaint.setTextScaleX(badge.availableLineWidth / measured);
+                        }
+                    }
+                }
+                canvas.drawText(line, textLeft, rowBaseline, bodyPaint);
                 bodyPaint.setTextScaleX(1f);
             }
         }
+        while (badges.size() > badgeCount) badges.remove(badges.size() - 1);
 
         // 底栏：翻页提示 + 页码
         if (drawChrome) {
@@ -966,6 +1022,55 @@ public class ReaderView extends View {
         if (menuOpen) {
             drawMenu(canvas);
         }
+    }
+
+    private ParagraphBadgeLayout.Badge drawParagraphBadge(Canvas canvas, int slot, int paragraphIndex,
+                                                         float drawnWidth, float baseline, Paint.FontMetrics fm) {
+        if (slot == badges.size()) badges.add(new ParagraphBadgeLayout.Badge());
+        ParagraphBadgeLayout.Badge badge = badges.get(slot);
+        Integer count = paragraphCommentCounts.get(paragraphIndex);
+        boolean hasComments = count != null && count > 0;
+        String label = ParagraphBadgeLayout.formatCount(hasComments ? count : 0);
+        float d = density();
+        float height = ParagraphBadgeLayout.height(bodyPaint.getTextSize(), d);
+        badgeTextPaint.setTextSize(height * 0.61f);
+        ParagraphBadgeLayout.place(badge, paragraphIndex, textLeft, drawnWidth, baseline, fm.ascent, fm.descent,
+                getWidth(), badgeTextPaint.measureText(label), height, d);
+
+        badgeStrokePaint.setColor(readingBar);
+        badgeStrokePaint.setAlpha(hasComments ? 190 : 105);
+        badgeStrokePaint.setStrokeWidth(d);
+        badgeFillPaint.setColor(readingBar);
+        badgeFillPaint.setAlpha(hasComments ? 18 : 8);
+        badgeTextPaint.setColor(readingBar);
+        badgeTextPaint.setAlpha(hasComments ? 235 : 135);
+
+        // 气泡和左下尾尖共用一条轮廓，尾尖根部没有描边接缝。
+        badgeBody.set(badge.left + d * 0.5f, badge.top + d * 0.5f,
+                badge.right - d * 0.5f, badge.bottom - height * 0.14f);
+        float l = badgeBody.left, r = badgeBody.right, t = badgeBody.top, b = badgeBody.bottom;
+        float radius = height * 0.31f;
+        badgePath.rewind();
+        badgePath.moveTo(l + radius, t);
+        badgePath.lineTo(r - radius, t);
+        badgePath.quadTo(r, t, r, t + radius);
+        badgePath.lineTo(r, b - radius);
+        badgePath.quadTo(r, b, r - radius, b);
+        badgePath.lineTo(l + radius * 1.7f, b);
+        badgePath.lineTo(l + radius * 0.65f, badge.bottom - d * 0.5f);
+        badgePath.lineTo(l + radius * 0.78f, b);
+        badgePath.quadTo(l, b, l, b - radius);
+        badgePath.lineTo(l, t + radius);
+        badgePath.quadTo(l, t, l + radius, t);
+        badgePath.close();
+        canvas.drawPath(badgePath, badgeFillPaint);
+        canvas.drawPath(badgePath, badgeStrokePaint);
+        if (hasComments) {
+            canvas.drawCircle(r - radius * 0.75f, t + radius * 0.64f, 0.65f * d, badgeTextPaint);
+        }
+        float labelBaseline = badgeBody.centerY() - (badgeTextPaint.ascent() + badgeTextPaint.descent()) * 0.5f;
+        canvas.drawText(label, badgeBody.centerX(), labelBaseline, badgeTextPaint);
+        return badge;
     }
 
     private String ellipsize(String text, Paint paint, float maxWidth) {
@@ -1769,6 +1874,14 @@ public class ReaderView extends View {
                 }
 
                 if (dt < 350 && Math.abs(dx) < 24f && Math.abs(dy) < 24f) {
+                    if (lineParagraphIndices != null) {
+                        int paragraphIndex = ParagraphBadgeLayout.hitTest(badges, event.getX(), event.getY(),
+                                android.view.ViewConfiguration.get(getContext()).getScaledTouchSlop());
+                        if (paragraphIndex >= 0) {
+                            if (listener != null) listener.onParagraphCommentRequested(paragraphIndex);
+                            return true;
+                        }
+                    }
                     if (phoneLayout && immersiveTap && event.getX() >= getWidth() / 3f
                             && event.getX() <= getWidth() * 2f / 3f) {
                         if (listener != null) listener.onChromeToggleRequested();

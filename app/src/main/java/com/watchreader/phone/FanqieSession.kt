@@ -3,6 +3,7 @@ package com.watchreader.phone
 import android.content.Context
 import android.graphics.Bitmap
 import android.util.LruCache
+import android.os.SystemClock
 import com.watchreader.fanqie.CoverArt
 import com.watchreader.fanqie.LocalBookDownloader
 import com.watchreader.fanqie.ProgressStore
@@ -49,6 +50,13 @@ internal class FanqieSession(context: Context) : AutoCloseable {
     private val cacheLock = Any()
     // Provider 元数据只有一个执行线程；在客户端排队，避免挤满其4个管道槽。
     private val metadataMutex = Mutex()
+    private val progressMutexes = HashMap<String, Mutex>()
+    private fun progressMutex(bookId: String) = synchronized(cacheLock) {
+        progressMutexes.getOrPut(bookId) { Mutex() }
+    }
+    private val countCache = object : LinkedHashMap<String, Map<Int, Int>>(16, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Map<Int, Int>>?) = size > 24
+    }
     private val checkedProgressAt = HashMap<String, Long>()
     private val directoryCache = object : LinkedHashMap<String, Pair<Long, List<ChapterInfo>>>(8, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, List<ChapterInfo>>>?): Boolean = size > 8
@@ -59,9 +67,6 @@ internal class FanqieSession(context: Context) : AutoCloseable {
     /** 换账号时自增：旧请求回来时不许写进新账号的缓存。 */
     @Volatile
     private var cacheGeneration = 0
-    /** 手动刷新分组时自增：旧的分组第一页请求不许覆盖新缓存。 */
-    @Volatile
-    private var previewGeneration = 0
     @Volatile
     private var sync: ProgressSync? = null
     private val detailsCache = object : LinkedHashMap<String, BookDetails>(8, 0.75f, true) {
@@ -71,10 +76,7 @@ internal class FanqieSession(context: Context) : AutoCloseable {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ChapterContent>?): Boolean = size > 8
     }
 
-    /** 分组预览只保存每组第一页的前 4 本，最多留 16 组，不拉完整 368 本目录。 */
-    private val previewCache = object : LinkedHashMap<String, List<BookInfo>>(8, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<BookInfo>>?): Boolean = size > 16
-    }
+    private val shelfPages = ShelfPages(client::bookshelf, SystemClock::elapsedRealtime)
 
     /** 仅缩略图，最多12MiB且不超过堆上限的1/16；不把详情大图放入书架缓存。 */
     private val thumbCache = object : LruCache<String, Bitmap>(
@@ -139,35 +141,13 @@ internal class FanqieSession(context: Context) : AutoCloseable {
     suspend fun groups(): List<ShelfGroup> = metadata { client.shelfGroups() }
 
     suspend fun shelf(group: String, cursor: String): Page<BookInfo> =
-        metadata { client.bookshelf(group, cursor) }
+        metadata { shelfPages.open(group, cursor) }
 
-    /**
-     * 分组拼贴预览：只读该组第一页，并只保留前 4 本元信息。
-     * 不读目录/正文、不拉进度、不触发下载。
-     */
-    suspend fun preview(group: String): List<BookInfo> = io {
-        synchronized(cacheLock) { previewCache[group] }?.let { return@io it }
-        previewPermits.withPermit {
-            synchronized(cacheLock) { previewCache[group] }?.let { return@withPermit it }
-            val generation = cacheGeneration
-            val previewMark = previewGeneration
-            val first = ShelfRules.previewOf(metadata { client.bookshelf(group, "").items })
-            synchronized(cacheLock) {
-                if (cacheGeneration == generation && previewGeneration == previewMark) {
-                    previewCache[group] = first
-                }
-            }
-            first
-        }
+    suspend fun preview(group: String): List<BookInfo> = previewPermits.withPermit {
+        metadata { shelfPages.preview(group) }
     }
 
-    /** 手动刷新书架时清掉分组拼贴的首页缓存，不丢详情/封面/章节。 */
-    fun clearPreviews() {
-        synchronized(cacheLock) {
-            previewGeneration++
-            previewCache.clear()
-        }
-    }
+    fun clearPreviews() = shelfPages.clear()
 
     suspend fun search(keyword: String, cursor: String): Page<BookInfo> =
         metadata { client.search(keyword, cursor) }
@@ -199,8 +179,15 @@ internal class FanqieSession(context: Context) : AutoCloseable {
 
     suspend fun directory(book: BookInfo): List<ChapterInfo> = metadata {
         val now = System.currentTimeMillis()
+        val generation = cacheGeneration
         synchronized(cacheLock) { directoryCache[book.id] }?.takeIf { now - it.first < 300_000L }?.second
-            ?: client.directory(book.id).also { fresh -> synchronized(cacheLock) { directoryCache[book.id] = now to fresh } }
+            ?: client.directory(book.id).also { fresh ->
+                synchronized(cacheLock) {
+                    if (cacheGeneration == generation) {
+                        directoryCache[book.id] = now to fresh
+                    }
+                }
+            }
     }
 
     suspend fun chapter(book: BookInfo, info: ChapterInfo): ChapterContent = io {
@@ -287,27 +274,36 @@ internal class FanqieSession(context: Context) : AutoCloseable {
         }
     }
 
-    /** 记录当前位置：时间戳单调递增，避免同毫秒覆盖。 */
+    /** 在调用方调度 IO 前排队，保留同一本书的翻页顺序。 */
     suspend fun savePosition(
         chapter: ChapterContent,
         chapterIndex: Int,
         chapterCount: Int,
         offset: Int,
-        previousTimestamp: Long,
-    ): Long = io {
-        val engine = sync ?: return@io 0L
-        val timestamp = maxOf(System.currentTimeMillis(), previousTimestamp + 1)
-        val progress = com.watchreader.fanqie.ChapterPosition.capture(
-            chapter, chapterIndex, chapterCount, offset, timestamp,
-        )
-        if (progress.paragraph >= 0) engine.store.put(progress)
-        timestamp
+        timestamp: Long,
+        accountScope: String,
+    ): ReadingProgress? = progressMutex(chapter.bookId).withLock {
+        io {
+            val store = ProgressStore(app, accountScope)
+            val saved = store.get(chapter.bookId)
+            if (saved != null && saved.timestamp >= timestamp) return@io saved
+            val progress = com.watchreader.fanqie.ChapterPosition.capture(
+                chapter, chapterIndex, chapterCount, offset, timestamp,
+            )
+            if (progress.paragraph >= 0) store.replace(saved, progress)
+            store.get(chapter.bookId)
+        }
     }
 
-    suspend fun flush(bookId: String): String = io {
-        val engine = sync ?: return@io "尚未连接账号"
+    suspend fun flush(bookId: String, accountScope: String = scope): String = progressMutex(bookId).withLock {
         try {
-            when (metadata { engine.flush(bookId) }) {
+            val result = metadata {
+                val engine = sync?.takeIf { scope == accountScope } ?: return@metadata null
+                val first = engine.flush(bookId)
+                if (first == ProgressSync.Result.DEFERRED) engine.flush(bookId) else first
+            }
+            when (result) {
+                null -> "尚未连接账号"
                 ProgressSync.Result.SENT -> "已与番茄同步"
                 ProgressSync.Result.REMOTE_NEWER -> "云端有较新进度，可立即同步到此处"
                 ProgressSync.Result.DEFERRED -> "本地进度待上传"
@@ -321,6 +317,32 @@ internal class FanqieSession(context: Context) : AutoCloseable {
 
     suspend fun comments(chapter: ChapterContent, paragraph: Paragraph, cursor: String): Page<Comment> =
         metadata { client.comments(chapter, paragraph, cursor) }
+
+    private fun countKey(chapter: ChapterContent) = "${chapter.bookId}:${chapter.itemId}:${chapter.version}"
+
+    suspend fun commentCounts(chapter: ChapterContent): Map<Int, Int> {
+        val key = countKey(chapter)
+        val generation = cacheGeneration
+        return try {
+            metadata {
+                synchronized(cacheLock) { countCache[key] } ?: run {
+                    val counts = client.commentCounts(chapter).toMap()
+                    synchronized(cacheLock) {
+                        if (generation == cacheGeneration) countCache.getOrPut(key) { counts } else emptyMap()
+                    }
+                }
+            }
+        } catch (t: Exception) {
+            if (t is CancellationException) throw t
+            emptyMap()
+        }
+    }
+
+    fun incrementCommentCount(chapter: ChapterContent, paragraphIndex: Int): Map<Int, Int> = synchronized(cacheLock) {
+        val key = countKey(chapter)
+        val counts = countCache[key].orEmpty()
+        (counts + (paragraphIndex to (counts.getOrDefault(paragraphIndex, 0) + 1))).also { countCache[key] = it }
+    }
 
     suspend fun publish(chapter: ChapterContent, paragraph: Paragraph, text: String): String =
         metadata { client.publish(chapter, paragraph, text) }
@@ -412,12 +434,12 @@ internal class FanqieSession(context: Context) : AutoCloseable {
     private fun clearCaches() {
         synchronized(cacheLock) {
             cacheGeneration++
-            previewGeneration++
             checkedProgressAt.clear()
             directoryCache.clear()
             detailsCache.clear()
             chapterCache.clear()
-            previewCache.clear()
+            countCache.clear()
+            shelfPages.clear()
             coverUrlCache.clear()
         }
         thumbCache.evictAll()
@@ -465,6 +487,32 @@ internal class FanqieSession(context: Context) : AutoCloseable {
             }
         }
         result
+    }
+
+    /** Small, streaming source check only; never hash/open the novel or fetch the network on detail entry. */
+    suspend fun downloadedFile(book: BookInfo): File? = io {
+        val account = scope
+        val files = File(app.filesDir, "books").listFiles { file ->
+            file.name.endsWith("_${book.id}.txt") && file.isFile && file.length() > 0
+        }.orEmpty()
+        files.firstOrNull { file ->
+            runCatching {
+                val metadata = File(file.parentFile, file.name + ".fanqie.json")
+                if (!metadata.isFile || metadata.length() > 8L * 1024 * 1024) return@runCatching false
+                android.util.JsonReader(metadata.reader()).use { reader ->
+                    reader.beginObject()
+                    var matches = false
+                    while (reader.hasNext()) {
+                        if (reader.nextName() == "scope") {
+                            matches = reader.nextString() == account
+                            break
+                        }
+                        reader.skipValue()
+                    }
+                    matches
+                }
+            }.getOrDefault(false)
+        }
     }
 
     override fun close() {

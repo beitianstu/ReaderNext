@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -29,6 +30,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -74,6 +76,11 @@ import ui.feice.mochi.basic.MochiButton
 import ui.feice.mochi.basic.MochiButtonStyle
 import androidx.compose.ui.text.font.FontWeight
 import ui.feice.mochi.basic.MochiSearchBar
+import ui.feice.mochi.basic.MochiSheet
+import ui.feice.mochi.basic.MochiSheetContent
+import ui.feice.mochi.basic.MochiSheetDetent
+import ui.feice.mochi.basic.MochiSheetHeader
+import ui.feice.mochi.basic.rememberMochiSheetState
 import ui.feice.mochi.basic.MochiTextField
 import ui.feice.mochi.basic.MochiToastHost
 import ui.feice.mochi.basic.Text
@@ -129,6 +136,8 @@ private enum class ChapterEntry { Resume, FirstPage, LastPage }
 internal class FanqieController(private val host: ComponentActivity) : ContextWrapper(host) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val progressLifetime = SupervisorJob()
+    private val progressScope = CoroutineScope(progressLifetime + Dispatchers.Main.immediate)
     private lateinit var session: FanqieSession
     private lateinit var prefs: SharedPreferences
     private var destroyed = false
@@ -187,12 +196,23 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
     private var progressChapterId by mutableStateOf("")
     private var hasKnownProgress by mutableStateOf(false)
     private var lastTimestamp = 0L
+    private var chapterAccount = ""
+    private var readerActive = false
+    private data class ExitPosition(val account: String, val book: String, val item: String, val offset: Int, val timestamp: Long, val upload: Boolean)
+    private var lastExit: ExitPosition? = null
     /** 本章准备恢复到的偏移；用来挡掉 setBook 首次回调的 0 偏移，避免覆盖云端进度。 */
     private var restoreAnchor = 0
     /** 跨章方向是一次性落点，收到真实页面后再恢复为普通位置恢复。 */
     private var chapterEntry = ChapterEntry.Resume
 
     private var paragraph by mutableStateOf<Paragraph?>(null)
+    private var inlineCommentSheetVisible by mutableStateOf(false)
+    private var inlineCommentParagraph by mutableStateOf<Paragraph?>(null)
+    private var inlineComposeMode by mutableStateOf(false)
+    private var chapterCommentCounts by mutableStateOf<Map<Int, Int>>(emptyMap())
+    private var commentsJob: Job? = null
+    private var commentsLoading by mutableStateOf(false)
+    private var commentsError by mutableStateOf<String?>(null)
     private var comments by mutableStateOf<List<Comment>>(emptyList())
     private var commentsNext by mutableStateOf("")
     private var commentsMore by mutableStateOf(false)
@@ -225,6 +245,13 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
     private var readingTheme by mutableStateOf(ReadingAppearance.DEFAULT_THEME)
     private var pageAnimation by mutableStateOf(ReadingAppearance.DEFAULT_ANIMATION)
     private var volumePageTurn by mutableStateOf(ReadingAppearance.DEFAULT_VOLUME_PAGE_TURN)
+    private var autoSyncOnExit by mutableStateOf(ReadingAppearance.DEFAULT_AUTO_SYNC_ON_EXIT)
+    private val syncPreferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { source, key ->
+        if (key == ReadingAppearance.KEY_AUTO_SYNC_ON_EXIT) {
+            autoSyncOnExit = source.getBoolean(key, ReadingAppearance.DEFAULT_AUTO_SYNC_ON_EXIT)
+            if (!autoSyncOnExit) syncJob?.cancel()
+        }
+    }
     private var formattingDisplay = false
     private var displayAnchor = 0
     private var restoringReader = false
@@ -267,6 +294,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
     init {
         prefs = host.getSharedPreferences(PhoneLibrary.PREFS, Context.MODE_PRIVATE)
         readAppearancePreferences()
+        prefs.registerOnSharedPreferenceChangeListener(syncPreferenceListener)
         downloadThreads = prefs.getInt("downloadThreads", 3).coerceIn(1, 64)
         session = FanqieSession(host)
     }
@@ -314,7 +342,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                 (nav.current == RouteShelf || nav.current.startsWith(RouteGroupPrefix))
             ) refreshShelfProgress()
         }
-        androidx.activity.compose.BackHandler(nav.current == RouteReader && controlsVisible) { controlsVisible = false }
+        androidx.activity.compose.BackHandler(nav.current == RouteReader && controlsVisible && !inlineCommentSheetVisible) { controlsVisible = false }
 
         LaunchedEffect(pendingRoute) {
             val target = pendingRoute ?: return@LaunchedEffect
@@ -1039,7 +1067,22 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
             }
             return
         }
-        val listener = readerListener(content)
+        DisposableEffect(Unit) {
+            readerActive = true
+            lastExit = null
+            onDispose {
+                if (!destroyed) flushCurrentReader()
+                readerActive = false
+                inlineCommentSheetVisible = false
+            }
+        }
+        val lineParagraphIndices = remember(content.itemId, content.paragraphs) {
+            IntArray(content.paragraphs.size) { content.paragraphs[it].index }
+        }
+        LaunchedEffect(content, sessionRevision) {
+            if (chapterAccount == session.scope) chapterCommentCounts = session.commentCounts(content)
+        }
+        val listener = remember(content) { readerListener(content) }
         val dark = MochiTheme.colorScheme.isDark
         val palette = remember(readingTheme, dark) { ReadingAppearance.resolve(readingTheme, dark) }
         val desiredFontSize = fontSize
@@ -1062,7 +1105,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
             onPrevPage = { currentReader?.turnPage(false, true) },
             onNextPage = { currentReader?.turnPage(true, true) },
             readerContent = { contentTopInset ->
-                key(content.itemId) {
+                key(content) {
                     ReaderPageTurn(pageTurnSerial, pageTurnForward, pageAnimation,
                         enabled = nav.current == RouteReader) {
                     AndroidView(
@@ -1084,6 +1127,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                                 restoringReader = true
                                 restoreAnchor = readerOffset
                                 setBook(book)
+                                setParagraphComments(lineParagraphIndices, chapterCommentCounts)
                                 setListener(listener)
                                 if (desiredEntry == ChapterEntry.LastPage) {
                                     restoreToEnd()
@@ -1095,6 +1139,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                         },
                         // uiMode/主题变化时只同步配色：不重设 book、不重排、不重新分页
                         update = { view ->
+                            view.updateParagraphCommentCounts(chapterCommentCounts)
                             view.setPhoneContentInsets(contentTopInset, 30f)
                             view.setReadingColors(palette.background, palette.body, palette.muted, palette.accent)
                         },
@@ -1121,11 +1166,14 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                 }
             },
         )
+        if (inlineCommentSheetVisible) {
+            inlineCommentParagraph?.let { target -> InlineCommentSheet(content, target) }
+        }
     }
 
     private fun readerListener(content: ChapterContent): ReaderView.Listener = object : ReaderView.Listener {
         override fun onProgressChanged(charOffset: Int, percent: Float) {
-            if (destroyed) return
+            if (destroyed || chapter !== content || selected?.id != content.bookId) return
             readerPercent = percent.roundToInt()
             chapterStart = currentReader?.isChapterStartPage ?: (charOffset == 0)
             if (formattingDisplay) return
@@ -1141,22 +1189,28 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                 return
             }
             restoreAnchor = 0
+            if (readerOffset == charOffset) return
             readerOffset = charOffset
+            lastTimestamp = maxOf(System.currentTimeMillis(), lastTimestamp + 1)
+            val timestamp = lastTimestamp
+            val account = chapterAccount
             val count = chapters.size
             val index = chapterIndex
             val requestSession = session
             val revision = sessionRevision
-            scope.launch {
-                val timestamp = requestSession.savePosition(content, index, count, charOffset, lastTimestamp)
-                if (session === requestSession && revision == sessionRevision && selected?.id == content.bookId) {
-                    lastTimestamp = timestamp
-                    if (timestamp > 0) {
+            progressScope.launch {
+                try {
+                    requestSession.savePosition(content, index, count, charOffset, timestamp, account)
+                    if (!destroyed && revision == sessionRevision && chapter === content && lastTimestamp == timestamp) {
                         hasKnownProgress = true
                         progressChapterId = content.itemId
                     }
-                    scheduleFlush()
+                } catch (t: Exception) {
+                    if (t is CancellationException) throw t
+                    if (!destroyed) notice = "本地阅读进度保存失败"
                 }
             }
+            scheduleFlush()
         }
 
         override fun onPageChanged(pageIndex: Int, pageCount: Int) {
@@ -1179,6 +1233,18 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
 
         override fun onChapterBoundary(forward: Boolean) {
             adjacentChapter(forward)
+        }
+
+        override fun onParagraphCommentRequested(paragraphIndex: Int) {
+            if (chapter !== content || publishing || chapterLoading || chapterAccount != session.scope) return
+            val target = content.paragraphs.firstOrNull { it.index == paragraphIndex } ?: return
+            inlineCommentParagraph = target
+            inlineComposeMode = false
+            draft = ""
+            confirming = false
+            publishError = null
+            inlineCommentSheetVisible = true
+            loadComments(content, target, append = false)
         }
     }
 
@@ -1226,6 +1292,8 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                 prefs.edit().putString(ReadingAppearance.KEY_ANIMATION, pageAnimation).apply()
             },
             volumePageTurn = volumePageTurn,
+            autoSyncOnExit = autoSyncOnExit,
+            onAutoSyncOnExit = { prefs.edit().putBoolean(ReadingAppearance.KEY_AUTO_SYNC_ON_EXIT, it).apply() },
             onVolumePageTurn = { enabled ->
                 volumePageTurn = enabled
                 prefs.edit().putBoolean(ReadingAppearance.KEY_VOLUME_PAGE_TURN, enabled).apply()
@@ -1276,13 +1344,41 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                         chevron = true,
                         onClick = {
                             paragraph = item
-                            comments = emptyList()
+                            loadComments(content, item, append = false)
                             nav.push(RouteComments)
                         },
                     )
                 }
                 if (shown < total) {
                     MochiListButton("更多段落", onClick = { limit += 50 })
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun InlineCommentSheet(content: ChapterContent, target: Paragraph) {
+        val state = rememberMochiSheetState(listOf(MochiSheetDetent.Medium, MochiSheetDetent.Large))
+        LaunchedEffect(Unit) { state.show() }
+        val count = chapterCommentCounts[target.index] ?: 0
+        val title = "第 ${target.index + 1} 段 · 段评" + if (count > 0) " ($count)" else ""
+        MochiSheet(state = state, onDismiss = { inlineCommentSheetVisible = false }) {
+            MochiSheetHeader(title, actions = {
+                MochiBarButton(if (inlineComposeMode) "返回列表" else "写段评", onClick = {
+                    if (!publishing) {
+                        confirming = false
+                        inlineComposeMode = !inlineComposeMode
+                    }
+                })
+            })
+            MochiSheetContent(Modifier.imePadding()) {
+                if (inlineComposeMode) {
+                    CommentEditor(content, target, onReviewList = { inlineComposeMode = false })
+                } else {
+                    CommentList(content, target)
+                    MochiButton(onClick = { inlineComposeMode = true }, modifier = Modifier.fillMaxWidth(), enabled = !publishing) {
+                        Text("发表段评")
+                    }
                 }
             }
         }
@@ -1305,30 +1401,26 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                 })
             },
         ) {
-            if (target != null) {
-                MochiListSection(header = "原文") {
-                    MochiListRow(target.text)
-                }
+            if (content != null && target != null) CommentList(content, target)
+        }
+    }
+
+    @Composable
+    private fun CommentList(content: ChapterContent, target: Paragraph) {
+        MochiListSection(header = "原文") { MochiListRow(target.text) }
+        MochiListSection(header = "段评") {
+            if (commentsLoading) MochiListRow("正在加载段评…", loading = true)
+            if (commentsError != null) {
+                MochiListRow("段评加载失败", subtitle = commentsError)
+                MochiListButton("重新加载", onClick = { loadComments(content, target, append = false) })
+            } else if (comments.isEmpty() && !commentsLoading) {
+                MochiListRow("暂无段评，点击右上角写下第一条")
             }
-            MochiListSection(header = "段评", footer = if (commentsMore) "还有更多段评" else null) {
-                if (comments.isEmpty() && !busy) {
-                    MochiListRow("暂无段评", subtitle = "写下第一条")
-                }
-                comments.forEach { comment ->
-                    MochiListRow(
-                        title = comment.text,
-                        subtitle = comment.author.takeIf { it.isNotBlank() } ?: "匿名",
-                    )
-                }
-                if (commentsMore) {
-                    MochiListButton("更多段评", onClick = {
-                        val chapterContent = content
-                        val para = target
-                        if (chapterContent != null && para != null) {
-                            scope.launch { loadComments(chapterContent, para, append = true) }
-                        }
-                    })
-                }
+            comments.forEach { comment ->
+                MochiListRow(title = comment.text, subtitle = comment.author.ifBlank { "匿名" })
+            }
+            if (commentsMore && !commentsLoading) {
+                MochiListButton("更多段评", onClick = { loadComments(content, target, append = true) })
             }
         }
     }
@@ -1342,6 +1434,15 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
             subtitle = target?.let { "第 ${it.index + 1} 段" },
             navigationIcon = { MochiBackButton(history = { "段评" }, onClick = { nav.pop() }) },
         ) {
+            if (content != null && target != null) CommentEditor(content, target, onReviewList = {
+                if (nav.current == RouteCompose) nav.pop()
+            })
+        }
+    }
+
+    @Composable
+    private fun CommentEditor(content: ChapterContent, target: Paragraph, onReviewList: () -> Unit) {
+        if (!confirming) {
             MochiListSection(header = "内容", footer = "发表后使用当前账号公开可见。") {
                 MochiTextField(
                     value = draft,
@@ -1353,55 +1454,32 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                     supportingText = "${draft.length}/500",
                 )
             }
-            if (!confirming) {
-                MochiButton(
-                    onClick = {
-                        if (draft.trim().isEmpty()) {
-                            publishError = "请输入 1–500 字"
-                        } else {
-                            publishError = null
-                            confirming = true
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("预览并确认", style = MochiTheme.textStyles.bodyLarge)
-                }
-            } else {
-                MochiListSection(
-                    header = "确认发表",
-                    footer = "确认后将使用当前账号公开发表，请勿重复发送。",
-                ) {
-                    MochiListRow("原文", subtitle = target?.text)
-                    MochiListRow("段评", subtitle = draft.trim())
-                }
-                if (publishError != null) {
-                    MochiListSection(header = "发送失败", footer = publishError) {
-                        MochiListRow("结果未确认", subtitle = publishError, destructive = true)
-                        MochiListButton("刷新段评确认", onClick = {
-                            if (content != null && target != null) {
-                                scope.launch { loadComments(content, target, append = false) }
-                            }
-                        })
-                    }
-                }
-                MochiButton(
-                    onClick = {
-                        if (content != null && target != null) publish(content, target)
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = !publishing,
-                ) {
-                    Text(if (publishing) "发送中…" else "确认公开发表", style = MochiTheme.textStyles.bodyLarge)
-                }
+            MochiButton(
+                onClick = { confirming = true },
+                enabled = draft.trim().length in 1..500 && !publishing,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("预览并确认") }
+        } else {
+            MochiListSection(header = "确认发表", footer = "确认后将使用当前账号公开发表。发送结果不明时，请刷新段评确认，不会自动重试。") {
+                MochiListRow("原文", subtitle = target.text)
+                MochiListRow("段评", subtitle = draft.trim())
+            }
+            if (publishError != null) {
                 MochiListSection {
-                    MochiListButton("返回修改", onClick = { confirming = false })
+                    MochiListRow("结果未确认", subtitle = publishError, destructive = true)
+                    MochiListButton("刷新段评确认", onClick = {
+                        onReviewList()
+                        loadComments(content, target, append = false)
+                    })
                 }
             }
-            if (publishError != null && !confirming) {
-                MochiListSection(header = "发送失败", footer = publishError) {
-                    MochiListRow("段评未发表", subtitle = publishError, destructive = true)
-                }
+            MochiButton(
+                onClick = { publish(content, target, onReviewList) },
+                enabled = !publishing && publishError == null,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text(if (publishing) "发送中…" else "确认公开发表") }
+            if (!publishing) MochiListSection {
+                MochiListButton("返回修改", onClick = { confirming = false; publishError = null })
             }
         }
     }
@@ -1955,16 +2033,23 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
         readAppearancePreferences()
         val book = selected ?: return
         val target = chapters.getOrNull(index) ?: return
+        if (readerActive) flushCurrentReader()
+        val account = session.scope
+        val revision = sessionRevision
         scope.launch {
             chapterLoading = true
             fatal = null
             try {
                 val content = session.chapter(book, target)
+                if (account != session.scope || revision != sessionRevision || selected?.id != book.id) return@launch
                 val built = buildChapterBook(content)
-                val restore = resumeProgress
-                    ?.takeIf { entry == ChapterEntry.Resume && it.itemId == content.itemId }
-                    ?.let { ChapterPosition.offset(content, it) }
-                    ?: 0
+                val resume = resumeProgress?.takeIf { entry == ChapterEntry.Resume && it.itemId == content.itemId }
+                val restore = resume?.let { ChapterPosition.offset(content, it) } ?: 0
+                lastTimestamp = resume?.timestamp ?: maxOf(System.currentTimeMillis(), lastTimestamp + 1)
+                chapterAccount = account
+                chapterCommentCounts = emptyMap()
+                inlineCommentSheetVisible = false
+                lastExit = null
                 chapter = content
                 chapterBook = built
                 chapterIndex = index
@@ -2023,9 +2108,56 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
     private fun scheduleFlush() {
         val book = selected ?: return
         syncJob?.cancel()
+        if (!autoSyncOnExit || !loggedIn || chapterAccount != session.scope) return
+        val account = chapterAccount
         syncJob = scope.launch {
-            delay(2000)
-            syncStatus = session.flush(book.id)
+            delay(15_000)
+            val status = session.flush(book.id, account)
+            if (selected?.id == book.id && account == session.scope) syncStatus = status
+        }
+    }
+
+    private fun flushCurrentReader() {
+        val bookId = selected?.id ?: return
+        flushProgressOnReaderExit(bookId, chapter, chapterIndex, chapters.size, readerOffset)
+    }
+
+    private fun flushProgressOnReaderExit(bookId: String, content: ChapterContent?, chapIdx: Int, chapCount: Int, offset: Int) {
+        if (content == null || content.bookId != bookId || chapCount == 0) return
+        syncJob?.cancel()
+        val account = chapterAccount
+        val upload = autoSyncOnExit && loggedIn && account == session.scope
+        val position = ExitPosition(account, bookId, content.itemId, offset, lastTimestamp, upload)
+        if (lastExit == position) return
+        lastExit = position
+        val revision = sessionRevision
+        fun stillCurrent() = !destroyed && revision == sessionRevision && selected?.id == bookId &&
+            chapter === content && lastTimestamp == position.timestamp && session.scope == account
+        fun showProgress(saved: ReadingProgress?) {
+            if (saved != null && stillCurrent()) {
+                resumeProgress = saved
+                progressChapterId = saved.itemId
+                hasKnownProgress = true
+                progressById = progressById + (bookId to saved)
+                progressKnownIds = progressKnownIds + bookId
+            }
+        }
+        progressScope.launch {
+            try {
+                val saved = session.savePosition(content, chapIdx, chapCount, offset, position.timestamp, account)
+                showProgress(saved)
+                if (upload && autoSyncOnExit) {
+                    val status = session.flush(bookId, account)
+                    if (stillCurrent()) {
+                        syncStatus = status
+                        showProgress(session.progressMap(listOf(bookId))[bookId])
+                    }
+                } else if (stillCurrent()) syncStatus = "进度已保存在本机"
+            } catch (t: Exception) {
+                if (t is CancellationException) throw t
+                if (lastExit == position) lastExit = null
+                if (stillCurrent()) syncStatus = "进度保存失败，请重试"
+            }
         }
     }
 
@@ -2063,35 +2195,56 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
     }
 
     private fun loadComments(content: ChapterContent, target: Paragraph, append: Boolean) {
-        scope.launch {
-            busy = true
+        if (append && (commentsLoading || !commentsMore)) return
+        commentsJob?.cancel()
+        val cursor = if (append) commentsNext else ""
+        if (!append) {
+            comments = emptyList()
+            commentsNext = ""
+            commentsMore = false
+        }
+        commentsLoading = true
+        commentsError = null
+        commentsJob = scope.launch {
             try {
-                val page = session.comments(content, target, if (append) commentsNext else "")
+                val page = session.comments(content, target, cursor)
                 comments = if (append) comments + page.items else page.items
                 commentsNext = page.next
                 commentsMore = page.more
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                notice = FanqieSession.errorText(t)
-            } finally {
-                busy = false
+                commentsError = FanqieSession.errorText(t)
             }
+            commentsLoading = false
         }
     }
 
-    private fun publish(content: ChapterContent, target: Paragraph) {
-        if (publishing) return
+    private fun publish(content: ChapterContent, target: Paragraph, onReviewList: () -> Unit) {
+        val text = draft.trim()
+        if (publishing || !confirming || text.length !in 1..500 || chapterAccount != session.scope) return
+        val revision = sessionRevision
+        val inline = inlineCommentSheetVisible
+        fun viewingTarget() = chapter === content && if (inline) {
+            inlineCommentSheetVisible && inlineCommentParagraph === target
+        } else paragraph === target
         scope.launch {
             publishing = true
             publishError = null
             try {
-                session.publish(content, target, draft.trim())
-                confirming = false
+                session.publish(content, target, text)
+                if (revision != sessionRevision || chapterAccount != session.scope) return@launch
+                val counts = session.incrementCommentCount(content, target.index)
+                if (chapter === content) chapterCommentCounts = counts
                 notice = "已发表"
-                loadComments(content, target, append = false)
+                if (viewingTarget()) {
+                    confirming = false
+                    draft = ""
+                    onReviewList()
+                    loadComments(content, target, append = false)
+                }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                publishError = "发送结果未确认：${FanqieSession.errorText(t)}。请先刷新段评，勿重复发送。"
+                if (viewingTarget()) publishError = "发送结果未确认：${FanqieSession.errorText(t)}。请先刷新段评，勿重复发送。"
             } finally {
                 publishing = false
             }
@@ -2161,10 +2314,11 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
         readingTheme = ReadingAppearance.normalizeTheme(prefs.getString(ReadingAppearance.KEY_THEME, ReadingAppearance.DEFAULT_THEME))
         pageAnimation = ReadingAppearance.normalizeAnimation(prefs.getString(ReadingAppearance.KEY_ANIMATION, ReadingAppearance.DEFAULT_ANIMATION))
         volumePageTurn = prefs.getBoolean(ReadingAppearance.KEY_VOLUME_PAGE_TURN, ReadingAppearance.DEFAULT_VOLUME_PAGE_TURN)
+        autoSyncOnExit = prefs.getBoolean(ReadingAppearance.KEY_AUTO_SYNC_ON_EXIT, ReadingAppearance.DEFAULT_AUTO_SYNC_ON_EXIT)
     }
 
     internal fun handleVolumeKeyEvent(event: KeyEvent): Boolean {
-        if (currentRoute != RouteReader || showToc || chapterLoading || chapter == null || chapterBook == null) {
+        if (currentRoute != RouteReader || showToc || inlineCommentSheetVisible || chapterLoading || chapter == null || chapterBook == null) {
             return false
         }
         val enabled = prefs.getBoolean(
@@ -2199,25 +2353,26 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
     }
 
     fun onHostResume() {
+        lastExit = null
         readAppearancePreferences()
         // 从独立阅读/账号页面回来时只刷新本机进度显示，不主动拉云端或下载。
         if (started && loggedIn) scope.launch { refreshShelfProgress() }
     }
 
     fun onHostPause() {
-        syncJob?.cancel()
-        val book = selected
-        if (book != null && loggedIn) {
-            scope.launch { syncStatus = session.flush(book.id) }
-        }
+        if (readerActive) flushCurrentReader()
     }
 
     fun close() {
+        if (readerActive) flushCurrentReader()
         destroyed = true
+        prefs.unregisterOnSharedPreferenceChangeListener(syncPreferenceListener)
         cancelDownload.set(true)
         syncJob?.cancel()
         persistJob?.cancel()
-        session.close()
         scope.cancel()
+        // 最后的落盘、上传仍持有插件连接；最后一个进度任务结束后再关闭。
+        progressLifetime.invokeOnCompletion { session.close() }
+        progressLifetime.complete()
     }
 }
