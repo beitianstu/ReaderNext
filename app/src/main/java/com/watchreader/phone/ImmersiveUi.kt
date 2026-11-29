@@ -14,11 +14,14 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.layout.onSizeChanged
@@ -32,6 +35,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -54,7 +60,6 @@ import ui.feice.mochi.effect.glass.rememberMochiBarBackdrop
 import ui.feice.mochi.navigation.mochiScrollEdgeFade
 import ui.feice.mochi.list.MochiListCard
 import ui.feice.mochi.list.MochiListRow
-import ui.feice.mochi.navigation.MochiBackButton
 import ui.feice.mochi.navigation.MochiTitleBar
 import ui.feice.mochi.theme.MochiDefaults
 import ui.feice.mochi.theme.MochiTheme
@@ -183,7 +188,7 @@ internal fun ReaderPage(
     val exiting by remember { derivedStateOf { progress.value > 0.001f } }
     val showChrome = controlsVisible || exiting
     val readerBackdrop = if (showChrome && MochiTheme.materials.bar != null) rememberMochiBarBackdrop(readingBackground) else null
-    Box(Modifier.fillMaxSize().background(readingBackground)) {
+    Box(Modifier.fillMaxSize().background(readingBackground).blockNavHorizontalSwipeBack()) {
         // Measure even when chrome is open. Create the view with final insets, preserving chapter-end entry.
         if (measuredHeaderPx > 0) Box(Modifier.fillMaxSize().mochiBackdropSource(readerBackdrop)) {
             readerContent(contentTop)
@@ -193,8 +198,16 @@ internal fun ReaderPage(
         if (showChrome) ReaderEdgeChrome(top = true, progress = { progress.value }) {
             MochiTitleBar(title, subtitle = subtitle,
                 backdrop = readerBackdrop,
-                navigationIcon = onBack?.let { action -> { MochiBackButton(onClick = action) } },
-                actions = { MochiBarButton("目录", onClick = onToc, navId = ReaderTocNav) })
+                navigationIcon = onBack?.let { action ->
+                    {
+                        // 不用注册到 MochiNavHost 的 MochiBackButton，避免退出阅读页时按钮脱离顶栏飞向左上角。
+                        MochiBarIconButton(
+                            onClick = action,
+                            modifier = Modifier.semantics { contentDescription = "返回" },
+                        ) { ReaderBackChevron() }
+                    }
+                },
+                actions = { MochiBarButton("目录", onClick = onToc) })
         }
         if (showChrome) ReaderEdgeChrome(top = false, progress = { progress.value }) {
             val panel: @Composable () -> Unit = {
@@ -203,8 +216,8 @@ internal fun ReaderPage(
                     QuickPageSwipeBar(onPrevPage = onPrevPage, onNextPage = onNextPage)
                     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        MochiBarButton("阅读设置", onClick = onDisplay, navId = ReaderDisplayNav)
-                        MochiBarButton("进度", onClick = onSeek, navId = ReaderSeekNav)
+                        MochiBarButton("阅读设置", onClick = onDisplay)
+                        MochiBarButton("进度", onClick = onSeek)
                         bottomExtraActions?.invoke()
                     }
                 }
@@ -216,6 +229,45 @@ internal fun ReaderPage(
             }
         }
         overlay()
+    }
+}
+
+/**
+ * 阻止 MochiNavHost 的全屏右滑返回手势截走阅读页的左右滑动翻页；
+ * 运行在 Main 阶段（子控件与启用了 disallowIntercept 的 ReaderView 之后、MochiNavHost 之前），
+ * 不影响点击、底栏快翻或系统边缘返回手势。
+ */
+private fun Modifier.blockNavHorizontalSwipeBack(): Modifier = pointerInput(Unit) {
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false)
+        var totalX = 0f
+        var totalY = 0f
+        while (true) {
+            val event = awaitPointerEvent(PointerEventPass.Main)
+            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+            if (!change.pressed || change.isConsumed) break
+            val delta = change.position - change.previousPosition
+            totalX += delta.x
+            totalY += delta.y
+            if (kotlin.math.abs(totalX) > viewConfiguration.touchSlop &&
+                kotlin.math.abs(totalX) > kotlin.math.abs(totalY)
+            ) {
+                change.consume()
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReaderBackChevron() {
+    val tint = MochiTheme.colorScheme.onSurface
+    Canvas(Modifier.size(20.dp)) {
+        val path = Path().apply {
+            moveTo(size.width * 0.607f, size.height * 0.16f)
+            lineTo(size.width * 0.267f, size.height * 0.5f)
+            lineTo(size.width * 0.607f, size.height * 0.84f)
+        }
+        drawPath(path, color = tint, style = Stroke(width = 2.1.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
     }
 }
 

@@ -306,8 +306,8 @@ public class ReaderView extends View {
     }
 
     /**
-     * 手机正文上下留白（dp）。沉浸模式下由 Mochi 信息条/底栏覆盖，正文需要让出固定高度，
-     * 但**只在打开时算一次**：开关操作栏不改变这里的值，所以不会重新分页。
+     * 手机正文上下留白（dp）。由手机壳根据实际信息条与系统安全区测量；
+     * 仅尺寸真的改变时保留字符锚点重新排版，单纯开关操作栏不改变留白。
      */
     public void setPhoneContentInsets(float topDp, float bottomDp) {
         float top = Math.max(0f, topDp);
@@ -1723,6 +1723,9 @@ public class ReaderView extends View {
         }
         switch (action) {
             case MotionEvent.ACTION_DOWN:
+                if (phoneLayout && getParent() != null) {
+                    getParent().requestDisallowInterceptTouchEvent(true);
+                }
                 downX = event.getX();
                 downY = event.getY();
                 downTime = System.currentTimeMillis();
@@ -1742,10 +1745,16 @@ public class ReaderView extends View {
                 return true;
 
             case MotionEvent.ACTION_CANCEL:
+                if (phoneLayout && getParent() != null) {
+                    getParent().requestDisallowInterceptTouchEvent(false);
+                }
                 removeCallbacks(longPressRunnable);
                 return true;
 
             case MotionEvent.ACTION_UP:
+                if (phoneLayout && getParent() != null) {
+                    getParent().requestDisallowInterceptTouchEvent(false);
+                }
                 removeCallbacks(longPressRunnable);
                 if (longPressFired) {
                     return true;

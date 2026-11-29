@@ -40,11 +40,6 @@ import ui.feice.mochi.navigation.MochiTitleBar
 import ui.feice.mochi.theme.MochiDefaults
 import ui.feice.mochi.theme.MochiTheme
 
-/** 阅读页顶栏的稳定 navId：阅读页与目录/设置页共用同一组顶栏控件。 */
-internal const val ReaderTocNav = "phone.reader.toc"
-internal const val ReaderDisplayNav = "phone.reader.display"
-internal const val ReaderSeekNav = "phone.reader.seek"
-
 /**
  * 把 Mochi 配色同步给 ReaderView 自绘的正文。只改颜色，不改排版；
  * 手表阅读页不调用这里，仍用 ReaderView 的默认暗色。
@@ -184,7 +179,9 @@ internal fun ReaderDisplayPage(
     }
 }
 
-/** 阅读页和主页设置共用同一组行距与背景控件。 */
+internal enum class ReadingAppearanceSection { LineSpacing, ParagraphSpacing, Background }
+
+/** Each section can also be a separate lazy item in the main settings screen. */
 @Composable
 internal fun ReaderAppearanceSections(
     lineSpacing: Float,
@@ -193,13 +190,14 @@ internal fun ReaderAppearanceSections(
     onReadingTheme: ((String) -> Unit)?,
     paragraphSpacing: Float = ReadingAppearance.DEFAULT_PARAGRAPH_SPACING,
     onParagraphSpacing: ((Float) -> Unit)? = null,
+    section: ReadingAppearanceSection? = null,
 ) {
     val spacing = ReadingAppearance.clampLineHeight(lineSpacing)
     val normalizedTheme = ReadingAppearance.normalizeTheme(readingTheme)
     val pickLineSpacing = onLineSpacing
     val pickTheme = onReadingTheme
     val dark = MochiTheme.colorScheme.isDark
-    if (pickLineSpacing != null) {
+    if (pickLineSpacing != null && (section == null || section == ReadingAppearanceSection.LineSpacing)) {
         MochiListSection(
             header = "行间距",
             footer = String.format(
@@ -210,8 +208,9 @@ internal fun ReaderAppearanceSections(
                 ReadingAppearance.MAX_LINE_HEIGHT,
             ),
         ) {
-            MochiListRow("行距倍率", value = String.format(Locale.US, "%.2f×", spacing))
             MochiListSliderRow(
+                title = "行距倍率",
+                valueText = String.format(Locale.US, "%.2f×", spacing),
                 value = spacing,
                 onValueChange = { pickLineSpacing(ReadingAppearance.clampLineHeight(it)) },
                 valueRange = ReadingAppearance.MIN_LINE_HEIGHT..ReadingAppearance.MAX_LINE_HEIGHT,
@@ -219,17 +218,16 @@ internal fun ReaderAppearanceSections(
             )
         }
     }
-    if (onParagraphSpacing != null) {
+    if (onParagraphSpacing != null && (section == null || section == ReadingAppearanceSection.ParagraphSpacing)) {
         val gap = ReadingAppearance.clampParagraphSpacing(paragraphSpacing)
         MochiListSection(header = "段落间距", footer = "在段落之间额外留白；0 保持原有间距，最多 2 个正文字高。") {
-            MochiListRow("段距", value = String.format(Locale.US, "%.1f×", gap))
-            MochiListSliderRow(value = gap,
+            MochiListSliderRow(title = "段距", valueText = String.format(Locale.US, "%.1f×", gap), value = gap,
                 onValueChange = { onParagraphSpacing(ReadingAppearance.clampParagraphSpacing(it)) },
                 valueRange = 0f..ReadingAppearance.MAX_PARAGRAPH_SPACING,
                 steps = 19)
         }
     }
-    if (pickTheme != null) {
+    if (pickTheme != null && (section == null || section == ReadingAppearanceSection.Background)) {
         MochiListSection(
             header = "背景",
             footer = "选择适合当前光线的阅读背景。",

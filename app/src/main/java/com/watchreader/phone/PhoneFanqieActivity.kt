@@ -1103,7 +1103,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
             },
             // 段评与字号/进度共用一行，窄屏时由 FlowRow 自然换行。
             bottomExtraActions = {
-                MochiBarButton("段评", onClick = { nav.push(RouteParagraphs) }, navId = "fanqie.comments")
+                MochiBarButton("段评", onClick = { nav.push(RouteParagraphs) })
             },
             overlay = {
                 if (chapterLoading) {
