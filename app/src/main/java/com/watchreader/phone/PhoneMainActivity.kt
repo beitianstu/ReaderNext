@@ -201,6 +201,7 @@ private fun PhoneApp(
         BackHandler(enabled = tab != RootTab.Home && !fanqieNav.canPop && !fanqieNav.isTransitioning) {
             tabs.select(RootTab.Home.ordinal)
         }
+        var zeppBooks by remember { mutableStateOf(emptyList<PhoneBook>()) }
         val goHome: () -> Unit = {
             fanqieNav.popTo(0)
             tabs.select(RootTab.Home.ordinal)
@@ -212,8 +213,22 @@ private fun PhoneApp(
                 fanqie.FanqieContent(nav = fanqieNav, onGoHome = goHome, rootContent = {
                     MochiTabScaffold(items = items, state = tabs, collapseOnScroll = false) { index ->
                         when (RootTab.entries[index]) {
-                            RootTab.Home -> MochiNavHost(homeNav, Modifier.fillMaxSize()) {
-                                LibraryPage(revision = revision, onMessage = { toast.show(it) })
+                            RootTab.Home -> MochiNavHost(homeNav, Modifier.fillMaxSize()) { route ->
+                                when (route) {
+                                    ZeppTransferRoute -> ZeppTransferPage(
+                                        books = zeppBooks,
+                                        onBack = { homeNav.pop() },
+                                        onMessage = { toast.show(it) },
+                                    )
+                                    else -> LibraryPage(
+                                        revision = revision,
+                                        onMessage = { toast.show(it) },
+                                        onOpenZeppTransfer = { localTxt ->
+                                            zeppBooks = localTxt
+                                            homeNav.push(ZeppTransferRoute)
+                                        },
+                                    )
+                                }
                             }
                             RootTab.Fanqie -> fanqie.GroupsPage(fanqieNav)
                             RootTab.Settings -> MochiNavHost(settingsNav, Modifier.fillMaxSize()) {
@@ -232,6 +247,7 @@ private fun PhoneApp(
 private fun LibraryPage(
     revision: Int,
     onMessage: (String) -> Unit,
+    onOpenZeppTransfer: (List<PhoneBook>) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -243,7 +259,6 @@ private fun LibraryPage(
     var error by remember { mutableStateOf<String?>(null) }
     var askedPermission by rememberSaveable { mutableStateOf(false) }
     var showImport by rememberSaveable { mutableStateOf(false) }
-    var showZeppTransfer by rememberSaveable { mutableStateOf(false) }
     var openZeppAfterImport by remember { mutableStateOf(false) }
     var showFilter by remember { mutableStateOf(false) }
     var showSort by remember { mutableStateOf(false) }
@@ -386,11 +401,13 @@ private fun LibraryPage(
         }
     }
 
+    val zeppBooks = remember(books) { books.filter { BookFormat.fromName(it.file.name) == BookFormat.TXT } }
+
     MochiSheet(state = importSheet, onDismiss = {
         showImport = false
         if (openZeppAfterImport) {
             openZeppAfterImport = false
-            showZeppTransfer = true
+            onOpenZeppTransfer(zeppBooks)
         }
     }) {
         MochiSheetHeader(
@@ -428,7 +445,7 @@ private fun LibraryPage(
                         if (!scanning) scope.launch { reload() }
                     },
                 )
-                MochiListRow("传书到 Zepp", subtitle = "将一本本地 TXT 发送到 WatchReader", chevron = true,
+                MochiListRow("传书到 Zepp", subtitle = "扫码连接、发送 TXT 及管理手表已发书籍", chevron = true,
                     onClick = {
                         openZeppAfterImport = true
                         importSheet.hide()
@@ -436,9 +453,6 @@ private fun LibraryPage(
             }
         }
     }
-
-    val zeppBooks = remember(books) { books.filter { BookFormat.fromName(it.file.name) == BookFormat.TXT } }
-    ZeppTransferSheet(visible = showZeppTransfer, books = zeppBooks, onDismiss = { showZeppTransfer = false })
 
     ShelfChoiceSheet(
         visible = showFilter,

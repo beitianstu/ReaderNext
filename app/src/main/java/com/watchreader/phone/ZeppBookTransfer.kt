@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import com.watchreader.TextDecoder
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.net.Inet4Address
@@ -22,6 +23,7 @@ private const val LEGACY_CHUNK_BYTES = 768
 private const val CHUNK_BYTES = 1536
 private const val BATCH_BYTES = 65536
 private const val MAX_HEADING_BYTES = 256
+private const val MAX_POST_BODY_BYTES = 64 * 1024
 private const val PACKED_INDEX_MAGIC = 0x524e4304
 private const val PACKED_INDEX_FOOTER_MAGIC = 0x524e4305
 private const val MAX_CHAPTERS = (ZEPP_MAX_INDEX_BYTES - 20) / 4
@@ -32,39 +34,92 @@ private val CHAPTER_HEADING = Regex(
     RegexOption.IGNORE_CASE,
 )
 
-/** A one-book URL served from the phone, with requests restricted to this phone. */
+internal class PreparedZeppBook(
+    val book: PhoneBook,
+    val title: String,
+    val bytes: ByteArray,
+    val id: String,
+    val bookId: String,
+    val hash: Long,
+    val indexBytes: ByteArray,
+    val indexHash: Long,
+    val chapterCount: Int,
+) {
+    fun toSentMeta(): ZeppSentMeta = ZeppSentMeta(
+        bookId = bookId,
+        size = bytes.size,
+        hash = hash,
+        chapterCount = chapterCount,
+        sourceSize = book.file.length(),
+        sourceModified = book.file.lastModified(),
+        transferId = id,
+    )
+}
+
+/**
+ * Local HTTP transfer & watch-book-management server restricted strictly to this phone
+ * (loopback 127.0.0.1 and this phone's own Wi-Fi IPv4).
+ */
 internal class ZeppBookTransfer private constructor(
     private val listener: ServerSocket,
-    private val title: String,
-    private val bytes: ByteArray,
-    private val id: String,
-    private val bookId: String,
-    private val hash: Long,
-    private val indexBytes: ByteArray,
-    private val indexHash: Long,
     private val key: String,
+    private val allowedHost: InetAddress?,
+    private val allowLoopback: Boolean,
+    private val singleShot: Boolean,
+    initialBook: PreparedZeppBook?,
+    private val onWatchBooksSync: ((List<ZeppWatchBook>) -> List<String>)?,
     private val onProgress: (Int) -> Unit,
     private val onFinished: (Boolean) -> Unit,
+    private val onBookTransferred: ((PreparedZeppBook) -> Unit)?,
+    val preferredPortUsed: Boolean = true,
 ) : AutoCloseable {
-    val address = "http://${listener.inetAddress.hostAddress}:${listener.localPort}/rn-zepp/$key"
+    val localPort: Int = listener.localPort
+    val address: String = if (listener.inetAddress.isAnyLocalAddress) {
+        "http://127.0.0.1:$localPort/rn-zepp/$key"
+    } else {
+        "http://${listener.inetAddress.hostAddress}:$localPort/rn-zepp/$key"
+    }
+    val loopbackUrl: String = "http://127.0.0.1:$localPort/rn-zepp/$key"
+    val wifiUrl: String? = (allowedHost as? Inet4Address)?.hostAddress?.let { "http://$it:$localPort/rn-zepp/$key" }
+
     @Volatile private var closed = false
+    @Volatile private var activeBook: PreparedZeppBook? = initialBook
+    @Volatile private var bookVersion: Int = 1
     private var expiresAt = System.nanoTime() + WINDOW_MS * 1_000_000L
+
+    fun setBook(prepared: PreparedZeppBook) {
+        activeBook = prepared
+        bookVersion++
+        expiresAt = System.nanoTime() + WINDOW_MS * 1_000_000L
+    }
+
+    fun clearBook() {
+        activeBook = null
+        bookVersion++
+    }
+
+    private fun isAllowedClient(client: InetAddress): Boolean {
+        if (!listener.inetAddress.isAnyLocalAddress) return client == listener.inetAddress
+        if (allowLoopback && client.isLoopbackAddress) return true
+        if (allowedHost != null && client == allowedHost) return true
+        return false
+    }
 
     fun run() {
         var complete = false
+        var trackedVersion = -1
         var served = 0
         var resumeBase = 0
         var indexServed = 0
         var lastProgress = 0
         try {
             listener.soTimeout = 1000
-            while (!closed && !Thread.currentThread().isInterrupted && System.nanoTime() < expiresAt) {
+            while (!closed && !Thread.currentThread().isInterrupted && (!singleShot || System.nanoTime() < expiresAt)) {
                 try {
                     listener.accept().use { socket ->
-                        if (socket.inetAddress != listener.inetAddress) return@use
-                        socket.soTimeout = 1500
+                        if (!isAllowedClient(socket.inetAddress)) return@use
+                        socket.soTimeout = 2000
                         val input = socket.getInputStream().buffered()
-                        // HTTP without keep-alive. Consume the bounded header before replying.
                         val headers = StringBuilder()
                         val headerDeadline = System.nanoTime() + 2_000_000_000L
                         while (!closed && !Thread.currentThread().isInterrupted && System.nanoTime() < headerDeadline &&
@@ -73,11 +128,52 @@ internal class ZeppBookTransfer private constructor(
                             if (b < 0) break
                             headers.append(b.toChar())
                         }
-                        val target = if (headers.endsWith("\r\n\r\n")) {
-                            headers.toString().substringBefore("\r\n").split(' ').takeIf { it.size == 3 && it[0] == "GET" }?.get(1)
-                        } else null
+                        if (!headers.endsWith("\r\n\r\n")) return@use
+
+                        val headerText = headers.toString()
+                        val reqParts = headerText.substringBefore("\r\n").split(' ')
+                        val method = reqParts.getOrNull(0)
+                        val target = reqParts.takeIf { it.size == 3 }?.get(1)
                         val prefix = "/rn-zepp/$key/"
                         val path = target?.takeIf { it.startsWith(prefix) }?.removePrefix(prefix)
+
+                        val currentVersion = bookVersion
+                        if (currentVersion != trackedVersion) {
+                            trackedVersion = currentVersion
+                            served = 0
+                            resumeBase = 0
+                            indexServed = 0
+                            lastProgress = 0
+                        }
+                        val current = activeBook
+
+                        if (method == "POST" && path == "watch-books") {
+                            val contentLength = parseContentLength(headerText)
+                            val bodyBytes = readFixedBody(input, contentLength)
+                            val reply = handleWatchBooks(bodyBytes, current != null)
+                            writeJsonResponse(socket, "200 OK", reply)
+                            expiresAt = System.nanoTime() + WINDOW_MS * 1_000_000L
+                            return@use
+                        }
+
+                        if (method != "GET") {
+                            writeJsonResponse(socket, "405 Method Not Allowed", "{\"error\":\"不支持的请求方法\"}")
+                            return@use
+                        }
+
+                        if (current == null) {
+                            val (st, json) = if (path == "meta") {
+                                "200 OK" to "{\"idle\":true}"
+                            } else {
+                                "404 Not Found" to "{\"error\":\"当前未选择待传书籍\"}"
+                            }
+                            writeJsonResponse(socket, st, json)
+                            return@use
+                        }
+
+                        val id = current.id
+                        val bytes = current.bytes
+                        val indexBytes = current.indexBytes
                         var isIndex = false
                         var isBase64 = false
                         var chunkBytes = CHUNK_BYTES
@@ -114,7 +210,9 @@ internal class ZeppBookTransfer private constructor(
                         val last = (path == "done/$id" && served == bytes.size) || path == "already/$id"
                         val base = if (isIndex) 0 else resumeBase
                         val count = if (offset != null && offset >= base && offset < payload.size &&
-                            ((offset - base) % chunkBytes == 0 || offset % chunkBytes == 0) && offset <= currentServed) minOf(chunkBytes, payload.size - offset) else 0
+                            ((offset - base) % chunkBytes == 0 || offset % chunkBytes == 0) && offset <= currentServed) {
+                            minOf(chunkBytes, payload.size - offset)
+                        } else 0
                         val (status, replyJson) = when {
                             path?.startsWith("prefix/$id/") == true -> {
                                 val parts = path.removePrefix("prefix/$id/").split('/')
@@ -128,7 +226,7 @@ internal class ZeppBookTransfer private constructor(
                                 } else "200 OK" to "{\"match\":false}"
                             }
                             path == "meta" -> "200 OK" to
-                                "{\"id\":\"$id\",\"bookId\":\"$bookId\",\"title\":${jsonQuote(title)},\"size\":${bytes.size},\"hash\":$hash,\"chunkSize\":$CHUNK_BYTES,\"batchSize\":$BATCH_BYTES,\"indexSize\":${indexBytes.size},\"indexHash\":$indexHash}"
+                                "{\"id\":\"$id\",\"bookId\":\"${current.bookId}\",\"title\":${jsonQuote(current.title)},\"size\":${bytes.size},\"hash\":${current.hash},\"chunkSize\":$CHUNK_BYTES,\"batchSize\":$BATCH_BYTES,\"indexSize\":${indexBytes.size},\"indexHash\":${current.indexHash}}"
                             count > 0 && offset != null && isBase64 -> "200 OK" to
                                 "{\"offset\":$offset,\"b64\":\"${Base64.getEncoder().encodeToString(payload.copyOfRange(offset, offset + count))}\"}"
                             count > 0 && offset != null -> "200 OK" to
@@ -136,11 +234,7 @@ internal class ZeppBookTransfer private constructor(
                             last -> "200 OK" to "{\"ok\":true}"
                             else -> "404 Not Found" to "{\"error\":\"传书地址或分块无效，请重新准备\"}"
                         }
-                        val body = replyJson.toByteArray(Charsets.UTF_8)
-                        val output = socket.getOutputStream().buffered()
-                        output.write("HTTP/1.1 $status\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${body.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
-                        output.write(body)
-                        output.flush()
+                        writeJsonResponse(socket, status, replyJson)
                         if (path == "meta" || count > 0) expiresAt = System.nanoTime() + WINDOW_MS * 1_000_000L
                         if (path == "meta" && served == 0) onProgress(0)
                         if (count > 0 && offset != null) {
@@ -155,7 +249,15 @@ internal class ZeppBookTransfer private constructor(
                                 }
                             }
                         }
-                        if (last) complete = true
+                        if (last) {
+                            if (singleShot) {
+                                complete = true
+                            } else {
+                                onBookTransferred?.invoke(current)
+                                activeBook = null
+                                bookVersion++
+                            }
+                        }
                     }
                 } catch (_: SocketTimeoutException) {
                     // Keep listening until the window expires or the user stops it.
@@ -169,6 +271,69 @@ internal class ZeppBookTransfer private constructor(
             close()
             if (!stopped && !Thread.currentThread().isInterrupted) onFinished(complete)
         }
+    }
+
+    private fun handleWatchBooks(bodyBytes: ByteArray, hasBook: Boolean): String {
+        val watchBooks = runCatching {
+            val root = ZeppJson.objectOf(String(bodyBytes, Charsets.UTF_8))
+            val list = root["books"] as? List<*> ?: emptyList<Any?>()
+            list.mapNotNull { entry ->
+                val map = entry as? Map<*, *> ?: return@mapNotNull null
+                val bookId = (map["bookId"] as? String).orEmpty().ifBlank {
+                    (map["transferId"] as? String).orEmpty()
+                }
+                val title = (map["title"] as? String).orEmpty()
+                if (bookId.isBlank() || title.isBlank()) return@mapNotNull null
+                ZeppWatchBook(
+                    bookId = bookId,
+                    title = title,
+                    size = (map["size"] as? Long) ?: 0L,
+                    transferId = (map["transferId"] as? String).orEmpty(),
+                )
+            }
+        }.getOrElse { emptyList() }
+        val deletes = onWatchBooksSync?.invoke(watchBooks).orEmpty()
+        return ZeppJson.encode(
+            mapOf(
+                "ok" to true,
+                "deleteBookIds" to deletes,
+                "hasBook" to hasBook,
+            )
+        )
+    }
+
+    private fun parseContentLength(headers: String): Int {
+        for (line in headers.split("\r\n")) {
+            if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                return line.substringAfter(':').trim().toIntOrNull()?.coerceIn(0, MAX_POST_BODY_BYTES) ?: 0
+            }
+        }
+        return 0
+    }
+
+    private fun readFixedBody(input: java.io.InputStream, length: Int): ByteArray {
+        if (length <= 0) return ByteArray(0)
+        val out = ByteArrayOutputStream(length)
+        val buf = ByteArray(minOf(4096, length))
+        var remaining = length
+        while (remaining > 0) {
+            val read = input.read(buf, 0, minOf(buf.size, remaining))
+            if (read <= 0) break
+            out.write(buf, 0, read)
+            remaining -= read
+        }
+        return out.toByteArray()
+    }
+
+    private fun writeJsonResponse(socket: java.net.Socket, status: String, replyJson: String) {
+        val body = replyJson.toByteArray(Charsets.UTF_8)
+        val output = socket.getOutputStream().buffered()
+        output.write(
+            ("HTTP/1.1 $status\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${body.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+                .toByteArray(Charsets.US_ASCII)
+        )
+        output.write(body)
+        output.flush()
     }
 
     override fun close() {
@@ -229,12 +394,7 @@ internal class ZeppBookTransfer private constructor(
             return indexBytes to fnv1a(indexBytes)
         }
 
-        fun prepare(
-            book: PhoneBook,
-            onProgress: (Int) -> Unit,
-            onFinished: (Boolean) -> Unit,
-            bindAddress: InetAddress = InetAddress.getByName("127.0.0.1"),
-        ): ZeppBookTransfer {
+        internal fun encodeBook(book: PhoneBook): PreparedZeppBook {
             val file: File = book.file
             if (!file.isFile || !file.canRead()) throw IOException("无法读取这本书的 TXT 文件")
             if (file.length() == 0L) throw IOException("TXT 没有正文")
@@ -249,11 +409,62 @@ internal class ZeppBookTransfer private constructor(
             val id = hex(digest.digest(bytes), 0, 16)
             val hash = fnv1a(bytes)
             val (indexBytes, indexHash) = buildChapterIndex(bytes, hash)
-            val token = ByteArray(16).also { SecureRandom().nextBytes(it) }
+            val chapterCount = ByteBuffer.wrap(indexBytes).order(ByteOrder.LITTLE_ENDIAN).getInt(12)
             val bookId = LocalBookAssets.resolveBookId(file, book.title.ifBlank { file.nameWithoutExtension }, book.author)
+            return PreparedZeppBook(book, title, bytes, id, bookId, hash, indexBytes, indexHash, chapterCount)
+        }
+
+        fun prepare(
+            book: PhoneBook,
+            onProgress: (Int) -> Unit,
+            onFinished: (Boolean) -> Unit,
+            bindAddress: InetAddress = InetAddress.getByName("127.0.0.1"),
+        ): ZeppBookTransfer {
+            val prepared = encodeBook(book)
+            val token = ByteArray(16).also { SecureRandom().nextBytes(it) }
             val listener = ServerSocket(0, 4, bindAddress)
-            return ZeppBookTransfer(listener, title, bytes, id, bookId, hash, indexBytes, indexHash,
-                hex(token, 0, token.size), onProgress, onFinished)
+            return ZeppBookTransfer(
+                listener = listener,
+                key = hex(token, 0, token.size),
+                allowedHost = bindAddress,
+                allowLoopback = bindAddress.isLoopbackAddress,
+                singleShot = true,
+                initialBook = prepared,
+                onWatchBooksSync = null,
+                onProgress = onProgress,
+                onFinished = onFinished,
+                onBookTransferred = null,
+            )
+        }
+
+        fun startSession(
+            pair: ZeppPair,
+            wifiHost: Inet4Address?,
+            onWatchBooksSync: (List<ZeppWatchBook>) -> List<String>,
+            onProgress: (Int) -> Unit,
+            onBookTransferred: (PreparedZeppBook) -> Unit,
+        ): ZeppBookTransfer {
+            val anyAddr = InetAddress.getByName("0.0.0.0")
+            var preferredUsed = true
+            val listener = try {
+                ServerSocket(pair.port, 8, anyAddr)
+            } catch (_: IOException) {
+                preferredUsed = false
+                ServerSocket(0, 8, anyAddr)
+            }
+            return ZeppBookTransfer(
+                listener = listener,
+                key = pair.key,
+                allowedHost = wifiHost,
+                allowLoopback = true,
+                singleShot = false,
+                initialBook = null,
+                onWatchBooksSync = onWatchBooksSync,
+                onProgress = onProgress,
+                onFinished = {},
+                onBookTransferred = onBookTransferred,
+                preferredPortUsed = preferredUsed,
+            )
         }
 
         private fun hex(bytes: ByteArray, start: Int, count: Int): String = buildString(count * 2) {
