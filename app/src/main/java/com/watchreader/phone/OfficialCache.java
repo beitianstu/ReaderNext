@@ -9,20 +9,16 @@ import org.json.JSONObject;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -51,8 +47,7 @@ import javax.crypto.spec.SecretKeySpec;
  *   <li>单文件 8 MiB、单章解压 4 MiB、整本 64 MiB/10000 章；每条 root 命令 10 秒超时。</li>
  * </ul>
  *
- * <p>本类不负责把结果放进书库；调用方拿到临时 TXT 后应使用
- * {@link LibraryFiles#importFrom} 做原子、不覆盖的导入，并删除临时文件。
+ * <p>仅在应用自己的书库中合并成功章节，源文件保持只读。
  */
 public final class OfficialCache {
 
@@ -69,7 +64,6 @@ public final class OfficialCache {
     private static final int MAX_KEY_FILE_BYTES = 64 * 1024;
     private static final int MAX_LS_BYTES = 2 * 1024 * 1024;
     private static final int MAX_STDERR_BYTES = 8 * 1024;
-    private static final byte[] CHAPTER_SEPARATOR = "\n\n".getBytes(StandardCharsets.UTF_8);
 
     private static final Pattern UID_DIR = Pattern.compile("\\d{1,20}");
     private static final Pattern BOOK_DIR = Pattern.compile("prefix_public_(\\d{1,20})");
@@ -130,7 +124,7 @@ public final class OfficialCache {
 
     /** 导入统计。readable 是实际列出的缓存文件数，不冒充全书总章数。 */
     public static final class ImportResult {
-        public final File textFile;
+        public final int added;
         public final int readable;
         public final int ok;
         public final int failed;
@@ -139,9 +133,9 @@ public final class OfficialCache {
         public final int duplicates;
         public final boolean orderReliable;
 
-        ImportResult(File textFile, int readable, int ok, int failed, int missingKey,
+        ImportResult(int added, int readable, int ok, int failed, int missingKey,
                      int corrupt, int duplicates, boolean orderReliable) {
-            this.textFile = textFile;
+            this.added = added;
             this.readable = readable;
             this.ok = ok;
             this.failed = failed;
@@ -241,12 +235,11 @@ public final class OfficialCache {
     // 导入
     // ------------------------------------------------------------------
 
-    /**
-     * 把一本书的已下载章节解码成一个临时 UTF-8 TXT。成功时调用方负责用
-     * {@link LibraryFiles#importFrom} 导入并删除 {@link ImportResult#textFile}。
-     */
-    public static ImportResult importBook(Context context, CacheBook book, Progress progress)
+    /** Keep publication and index changes serialized, including across activity recreation. */
+    public static synchronized ImportResult importBook(Context context, CacheBook book, Progress progress)
             throws CacheException {
+        if (!UID_DIR.matcher(book.uid).matches() || !UID_DIR.matcher(book.bookId).matches())
+            throw new CacheException("缓存来源无效");
         checkCancelled();
 
         List<String> names = Root.ls(FILES_ROOT + "/" + book.uid + "/prefix_public_" + book.bookId);
@@ -261,159 +254,64 @@ public final class OfficialCache {
             throw new CacheException("缓存章数超过 " + MAX_CHAPTERS + "，已拒绝整本导入");
         }
 
-        Map<String, byte[]> keys = readKeys(book.uid);
-        try {
-            return decodeBook(context, book, files, keys, progress);
-        } finally {
-            clearKeys(keys);
-        }
-    }
-
-    private static ImportResult decodeBook(Context context, CacheBook book, List<String> files,
-                                           Map<String, byte[]> keys, Progress progress)
-            throws CacheException {
-        List<ChapterMeta> chapters = new ArrayList<>();
-        Set<String> seen = new HashSet<>();
-        int duplicates = 0;
-        int missingKey = 0;
-        int corrupt = 0;
-        long firstPassBytes = 0;
-        String dir = FILES_ROOT + "/" + book.uid + "/prefix_public_" + book.bookId;
-
-        // 第一遍只读元数据：确定去重、缺密钥和排序，不保留正文，避免整本正文驻留内存。
-        for (int index = 0; index < files.size(); index++) {
-            checkCancelled();
-            if (progress != null) {
-                progress.onProgress("读取元数据 " + (index + 1) + "/" + files.size());
-            }
-            String file = files.get(index);
-            byte[] raw = Root.cat(dir + "/" + file, MAX_FILE_BYTES);
-            if (raw == null) {
-                corrupt++;
-                continue;
-            }
-            firstPassBytes += raw.length;
-            if (firstPassBytes > MAX_BOOK_BYTES) {
-                throw new CacheException("缓存总大小超过 64 MiB，已拒绝整本导入");
-            }
-
-            ChapterMeta meta;
-            try {
-                meta = readMeta(raw, book.bookId, file);
-            } catch (Exception error) {
-                meta = null;
-            }
-            if (meta == null) {
-                corrupt++;
-                continue;
-            }
-            if (!keys.containsKey(meta.keyVersion)) {
-                missingKey++;
-                continue;
-            }
-            if (meta.chapterId > 0) {
-                String identity = dedupeKey(meta.bookId, meta.chapterId);
-                if (!seen.add(identity)) {
-                    duplicates++;
-                    continue;
-                }
-            }
-            chapters.add(meta);
-        }
-
-        if (chapters.isEmpty()) {
-            throw new CacheException(failureText(missingKey, corrupt));
-        }
-
-        Collections.sort(chapters, new Comparator<ChapterMeta>() {
-            @Override
-            public int compare(ChapterMeta left, ChapterMeta right) {
-                if (left.order != null && right.order != null) {
-                    return Integer.compare(left.order, right.order);
-                }
-                if (left.order != null) return -1;
-                if (right.order != null) return 1;
-                // 没有真实序号时保持目录读取顺序；此时 orderReliable=false，界面明确提示不可靠。
-                return 0;
-            }
-        });
-
-        boolean orderReliable = true;
-        Set<Integer> usedOrders = new HashSet<>();
-        for (ChapterMeta meta : chapters) {
-            if (meta.order == null || !usedOrders.add(meta.order)) {
-                orderReliable = false;
-                break;
-            }
-        }
-
-        File temp = null;
-        boolean keep = false;
-        int ok = 0;
-        try {
-            temp = File.createTempFile("fanqie-cache-", ".txt", context.getCacheDir());
-            long secondPassBytes = 0;
-            try (OutputStream output = new FileOutputStream(temp)) {
-                for (int index = 0; index < chapters.size(); index++) {
-                    checkCancelled();
-                    ChapterMeta meta = chapters.get(index);
-                    if (progress != null) {
-                        progress.onProgress("解密正文 " + (index + 1) + "/" + chapters.size());
-                    }
-                    byte[] raw = Root.cat(dir + "/" + meta.fileName, MAX_FILE_BYTES);
-                    if (raw == null) {
-                        corrupt++;
-                        continue;
-                    }
-                    secondPassBytes += raw.length;
-                    if (secondPassBytes > MAX_BOOK_BYTES) {
-                        throw new CacheException("缓存总大小超过 64 MiB，已拒绝整本导入");
-                    }
-
-                    String body;
-                    try {
-                        JSONObject object = parseObject(raw);
-                        if (object == null) {
+        int listed = files.size();
+        File library = new File(context.getFilesDir(), "books/official-" +
+                java.util.UUID.nameUUIDFromBytes(book.uid.getBytes(StandardCharsets.UTF_8)));
+        if (!library.isDirectory() && !library.mkdirs()) throw new CacheException("无法创建书库目录");
+        File target = new File(library, "fanqie-" + book.bookId + ".txt");
+        try (CacheEdition edition = new CacheEdition(target)) {
+            files.removeIf(edition::imported);
+            int missingKey = 0, corrupt = 0, duplicates = 0;
+            if (!files.isEmpty()) {
+                String dir = FILES_ROOT + "/" + book.uid + "/prefix_public_" + book.bookId;
+                Map<String, byte[]> keys = readKeys(book.uid);
+                long bytes = 0;
+                try {
+                    for (int i = 0; i < files.size(); i++) {
+                        checkCancelled();
+                        if (progress != null && (i % 10 == 0 || i == files.size() - 1))
+                            progress.onProgress("导入新章节 " + (i + 1) + "/" + files.size());
+                        String file = files.get(i);
+                        byte[] raw = Root.cat(dir + "/" + file, MAX_FILE_BYTES);
+                        if (raw == null) { corrupt++; continue; }
+                        bytes += raw.length;
+                        if (bytes > MAX_BOOK_BYTES) throw new CacheException("本次缓存超过 64 MiB，已停止导入");
+                        ChapterMeta meta;
+                        String block;
+                        try {
+                            JSONObject object = parseObject(raw);
+                            meta = readMeta(object, book.bookId);
+                            if (meta == null || !book.bookId.equals(meta.bookId)) { corrupt++; continue; }
+                            if (edition.hasChapter(meta.chapterId)) { duplicates++; continue; }
+                            if (!keys.containsKey(meta.keyVersion)) { missingKey++; continue; }
+                            String title = meta.title.trim();
+                            block = chapterBlock(title, decodeBody(object, keys));
+                            if (block.isEmpty() || block.equals(title)) { corrupt++; continue; }
+                        } catch (CancellationException cancelled) {
+                            throw cancelled;
+                        } catch (CacheException error) {
+                            if (error.getMessage() != null && error.getMessage().startsWith("缺少")) missingKey++;
+                            else corrupt++;
+                            continue;
+                        } catch (Exception error) {
                             corrupt++;
                             continue;
                         }
-                        body = decodeBody(object, keys);
-                    } catch (CacheException error) {
-                        if (error.getMessage() != null && error.getMessage().startsWith("缺少")) {
-                            missingKey++;
-                        } else {
-                            corrupt++;
-                        }
-                        continue;
-                    } catch (Exception error) {
-                        corrupt++;
-                        continue;
+                        edition.add(file, meta.chapterId, meta.order, block.getBytes(StandardCharsets.UTF_8));
                     }
-
-                    String title = meta.title == null ? "" : meta.title.trim();
-                    String block = chapterBlock(title, body);
-                    if (block.isEmpty() || block.equals(title)) {
-                        corrupt++;
-                        continue;
-                    }
-                    if (ok > 0) output.write(CHAPTER_SEPARATOR);
-                    output.write(block.getBytes(StandardCharsets.UTF_8));
-                    ok++;
+                } finally {
+                    clearKeys(keys);
                 }
-                output.flush();
             }
-
-            if (ok == 0) {
-                throw new CacheException(failureText(missingKey, corrupt));
-            }
-            int failed = missingKey + corrupt;
-            keep = true;
-            return new ImportResult(temp, files.size(), ok, failed, missingKey,
-                    corrupt, duplicates, orderReliable);
+            if (edition.count() == 0) throw new CacheException(failureText(missingKey, corrupt));
+            if (progress != null && edition.added() > 0) progress.onProgress("正在合并章节…");
+            checkCancelled();
+            edition.commit();
+            LocalBookAssets.INSTANCE.registerCache(target, book.name, book.bookId);
+            return new ImportResult(edition.added(), listed, edition.count(), missingKey + corrupt,
+                    missingKey, corrupt, duplicates, edition.ordered());
         } catch (IOException error) {
-            throw new CacheException("写入临时文件失败");
-        } finally {
-            if (!keep && temp != null) temp.delete();
+            throw new CacheException("无法更新本地书籍，请检查书籍索引或可用空间");
         }
     }
 
@@ -431,16 +329,14 @@ public final class OfficialCache {
     // ------------------------------------------------------------------
 
     private static final class ChapterMeta {
-        final String fileName;
         final String bookId;
         final long chapterId;
         final String title;
         final String keyVersion;
         final Integer order;
 
-        ChapterMeta(String fileName, String bookId, long chapterId, String title,
+        ChapterMeta(String bookId, long chapterId, String title,
                     String keyVersion, Integer order) {
-            this.fileName = fileName;
             this.bookId = bookId;
             this.chapterId = chapterId;
             this.title = title;
@@ -449,9 +345,7 @@ public final class OfficialCache {
         }
     }
 
-    private static ChapterMeta readMeta(byte[] raw, String fallbackBookId, String fileName)
-            throws Exception {
-        JSONObject object = parseObject(raw);
+    private static ChapterMeta readMeta(JSONObject object, String fallbackBookId) {
         if (object == null) return null;
         String content = object.optString("content", "");
         if (content == null || content.trim().isEmpty()) return null;
@@ -466,7 +360,7 @@ public final class OfficialCache {
 
         Integer explicit = explicitOrder(object);
         Integer order = explicit != null ? explicit : chapterOrderFromTitle(title);
-        return new ChapterMeta(fileName, bookId, chapterId, title, keyVersion, order);
+        return new ChapterMeta(bookId, chapterId, title, keyVersion, order);
     }
 
     /** 从首 64 字节内的第一个 '{' 开始，去掉可能的 Java 序列化尾部。 */

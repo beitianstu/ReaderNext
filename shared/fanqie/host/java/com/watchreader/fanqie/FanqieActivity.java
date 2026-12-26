@@ -71,11 +71,11 @@ public final class FanqieActivity extends Activity {
     @Override public boolean dispatchGenericMotionEvent(MotionEvent event){if(reader==null&&crownScroller.handle(event,scroll))return true;return super.dispatchGenericMotionEvent(event);}
     private void fatal(String message){TextView t=new TextView(this);t.setText(message);t.setTextColor(Color.WHITE);t.setBackgroundColor(0xff0b0f14);t.setPadding(dp(28),dp(40),dp(28),dp(28));setContentView(t);}
     private void page(String title,String name){crownScroller.reset();chapterLoading=false;generation++;screen=name;reader=null;retryAction=null;syncLabel=null;
-        root=new LinearLayout(this);root.setOrientation(1);root.setBackgroundColor(0xff0b0f14);root.setPadding(dp(24),dp(16),dp(24),dp(20));
+        root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setBackgroundColor(0xff0b0f14);root.setPadding(dp(24),dp(16),dp(24),dp(20));
         heading=text(title,15);heading.setSingleLine();heading.setEllipsize(android.text.TextUtils.TruncateAt.END);heading.setGravity(Gravity.CENTER);root.addView(heading,new LinearLayout.LayoutParams(-1,dp(27)));
         nav=new LinearLayout(this);nav.setGravity(Gravity.CENTER);root.addView(nav,new LinearLayout.LayoutParams(-1,dp(32)));
         small(nav,"书架",()->home());small(nav,"搜索",()->searchForm());small(nav,"账号",()->accountPage());
-        scroll=new ScrollView(this);scroll.setFillViewport(false);body=new LinearLayout(this);body.setOrientation(1);body.setPadding(dp(2),dp(4),dp(2),dp(16));scroll.addView(body);root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));setContentView(root);
+        scroll=new ScrollView(this);scroll.setFillViewport(false);body=new LinearLayout(this);body.setOrientation(LinearLayout.VERTICAL);body.setPadding(dp(2),dp(4),dp(2),dp(16));scroll.addView(body);root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));setContentView(root);
     }
     private TextView text(String s,int size){TextView t=new TextView(this);t.setText(s);t.setTextSize(size);t.setTextColor(0xffe6edf5);t.setPadding(dp(4),dp(3),dp(4),dp(3));return t;}
     private Button button(String label,Runnable action){Button b=new Button(this);b.setText(label);b.setTextSize(12);b.setAllCaps(false);b.setTextColor(0xffe6edf5);b.setBackgroundTintList(android.content.res.ColorStateList.valueOf(0xff1b293a));b.setMinHeight(dp(38));b.setMinimumHeight(dp(38));b.setPadding(dp(4),dp(3),dp(4),dp(3));b.setOnClickListener(v->action.run());return b;}

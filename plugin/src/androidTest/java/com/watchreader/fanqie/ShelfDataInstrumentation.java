@@ -44,7 +44,7 @@ public final class ShelfDataInstrumentation extends Instrumentation {
                 .put(new JSONObject().put("book_id","100").put("item_id","111").put("read_timestamp_ms",123456)
                     .put("real_chapter_order",8).put("progress_rate",0.25).put("paragraph_id",2))
                 .put(new JSONObject().put("book_id","200").put("item_id","222").put("read_timestamp",120)
-                    .put("real_chapter_order",1).put("progress_pos_info_v2",new JSONObject()
+                    .put("progress_pos_info_v2",new JSONObject()
                         .put("start_container_index",0).put("start_element_index",3).put("start_element_offset",5)))
                 .put(new JSONObject().put("book_id","999").put("item_id","9999").put("read_timestamp_ms",1000)));
         });
@@ -54,6 +54,7 @@ public final class ShelfDataInstrumentation extends Instrumentation {
         check(progress.size()==2&&!progress.containsKey("999")&&!progress.containsKey("300"),"Absent and unrelated books handled");
         check(progress.get("100").chapter==7&&progress.get("100").bookRate==0.25,"Chapter order and rate");
         check(progress.get("200").timestamp==120000&&progress.get("200").paragraph==3&&progress.get("200").paragraphOffset==5,"Legacy timestamp and paragraph fallback");
+        check(progress.get("200").chapter==-1,"Unknown chapter order stays unknown");
         check(plugin.details(new BookInfo("100","测试书","作者")).latestChapter.isEmpty(),"Requested item title is not latest chapter");
         int before=calls[0];
         try{plugin.readProgressBatch(Collections.nCopies(21,"100"));throw new AssertionError("Must reject oversized batch");}catch(Exception expected){}
@@ -78,7 +79,38 @@ public final class ShelfDataInstrumentation extends Instrumentation {
             failing[0]=false;
             check(!restarted.shelfGroups().isEmpty(),"Read can recover with the saved account, without reimport");
         } finally { saved.clear(); }
-        result.putString("summary","PASS: batch progress, latest chapter, encrypted login restore, timeout preservation and recovery; synthetic transport only");
+        verifyShelfErrors(isolated);
+        result.putString("summary","PASS: batch progress, latest chapter, encrypted login restore, timeout recovery, and 101119 diagnostics; synthetic transport only");
         finish(Activity.RESULT_OK,result);
     }catch(Throwable t){result.putString("failure",t.toString());finish(Activity.RESULT_CANCELED,result);}}
+
+    private static void verifyShelfErrors(Context isolated) throws Exception {
+        JSONObject[] shelf = {new JSONObject().put("code", 101119)};
+        JSONObject[] account = {new JSONObject().put("message", "error")
+            .put("data", new JSONObject().put("error_code", 13))};
+        FanqiePlugin plugin = new FanqiePlugin(new CredentialStore(isolated), (host,path,query,body,headers) ->
+            path.equals("/passport/account/info/v2/") ? account[0] : shelf[0]);
+        field(plugin, "cookie", "sessionid=synthetic-only");
+        expectShelfError(plugin, "登录已失效");
+        account[0] = new JSONObject().put("message", "success")
+            .put("data", new JSONObject().put("user_id", "123"));
+        expectShelfError(plugin, "账号已登录，但云书架读取失败（101119）");
+        account[0] = new JSONObject();
+        expectShelfError(plugin, "暂时无法确认登录状态");
+        shelf[0] = new JSONObject().put("code", 0).put("data", new JSONObject());
+        expectShelfError(plugin, "接口响应格式异常");
+        shelf[0].getJSONObject("data").put("book_shelf_info", new JSONArray());
+        check(plugin.shelfGroups().get(0).count == 0, "Explicit empty shelf succeeds after malformed response");
+        check(plugin.loggedIn(), "Shelf diagnostics preserve the saved session");
+    }
+
+    private static void expectShelfError(FanqiePlugin plugin, String message) throws Exception {
+        try {
+            plugin.shelfGroups();
+        } catch (Exception expected) {
+            check(PluginErrors.message(expected).contains(message), "Unexpected shelf diagnostic for " + message);
+            return;
+        }
+        throw new AssertionError("Expected shelf diagnostic for " + message);
+    }
 }

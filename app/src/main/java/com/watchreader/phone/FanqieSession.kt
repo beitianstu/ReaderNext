@@ -177,10 +177,10 @@ internal class FanqieSession(context: Context) : AutoCloseable {
         synchronized(cacheLock) { coverUrlCache[bookId] = url }
     }
 
-    suspend fun directory(book: BookInfo): List<ChapterInfo> = metadata {
+    suspend fun directory(book: BookInfo, refresh: Boolean = false): List<ChapterInfo> = metadata {
         val now = System.currentTimeMillis()
         val generation = cacheGeneration
-        synchronized(cacheLock) { directoryCache[book.id] }?.takeIf { now - it.first < 300_000L }?.second
+        synchronized(cacheLock) { directoryCache[book.id] }?.takeIf { !refresh && now - it.first < 300_000L }?.second
             ?: client.directory(book.id).also { fresh ->
                 synchronized(cacheLock) {
                     if (cacheGeneration == generation) {
@@ -451,15 +451,22 @@ internal class FanqieSession(context: Context) : AutoCloseable {
      * 下载到私有书库：复用 LocalBookDownloader 的分章断点/校验逻辑。
      * @return 完成的文件；null 表示用户暂停（已完成章节保留）
      */
+    data class DownloadResult(val file: File, val directory: List<ChapterInfo>, val unchanged: Boolean)
+
     suspend fun download(
         book: BookInfo,
         chapters: List<ChapterInfo>,
         threads: Int,
         cancel: AtomicBoolean,
         onProgress: (Int, Int) -> Unit,
-    ): File? = io {
+    ): DownloadResult? = io {
         val downloadScope = scope
         val generation = cacheGeneration
+        val existing = downloadedFile(book)
+        val current = if (existing != null) directory(book, refresh = true) else chapters
+        val previousLength = existing?.length()
+        val previousTime = existing?.lastModified()
+        if (cancel.get() || closed || generation != cacheGeneration) return@io null
         val downloader = LocalBookDownloader(
             File(app.filesDir, "books"),
             File(app.filesDir, "fanqie-downloads"),
@@ -468,14 +475,20 @@ internal class FanqieSession(context: Context) : AutoCloseable {
         val result = downloader.download(
             downloadScope,
             book,
-            chapters,
+            current,
             client,
-            { cancel.get() || closed },
-        ) { done, total -> onProgress(done, total) }
-        if (result != null && !cancel.get() && !closed) {
+            { cancel.get() || closed || generation != cacheGeneration },
+            { done, total -> onProgress(done, total) },
+            existing,
+        ) ?: return@io null
+        // An existing file already has its cover and local position. Never fetch its current chapter again.
+        if (existing != null) {
+            return@io DownloadResult(result, current, result.length() == previousLength && result.lastModified() == previousTime)
+        }
+        if (!cancel.get() && !closed) {
             if (scope != downloadScope || generation != cacheGeneration) {
                 LocalBookAssets.persist(app, result, downloadScope, book, client, null, null)
-                return@io result
+                return@io DownloadResult(result, current, false)
             }
             val position = progress(book).first
             val image = try { thumb(book) } catch (t: Throwable) {
@@ -486,7 +499,7 @@ internal class FanqieSession(context: Context) : AutoCloseable {
                 LocalBookAssets.persist(app, result, downloadScope, book, client, position, image)
             }
         }
-        result
+        DownloadResult(result, current, false)
     }
 
     /** Small, streaming source check only; never hash/open the novel or fetch the network on detail entry. */

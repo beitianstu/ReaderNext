@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 108 108">
+  <title>Reader Next — tilted tomato and open page</title>
+  <rect width="108" height="108" rx="28" fill="#F8EEE8"/>
+  <g transform="translate(54 54) rotate(45) scale(.86) translate(-54 -54)">
+    <path fill="#A8796D" fill-rule="evenodd" d="M54 38C46 32 34 36 32 48C28 63 39 77 54 78C69 77 80 63 76 48C74 36 62 32 54 38Z M43 49C47 47 51 48 54 51C57 48 61 47 65 49L65 63C61 61 57 62 54 65C51 62 47 61 43 63Z M54 37C48.96 34.12 45.36 34.84 42.48 31.96C46.8 29.08 50.4 30.52 51.84 31.96C49.68 26.92 51.12 24.76 53.28 23.32C56.16 26.92 56.88 29.8 56.16 31.96C60.48 27.64 63.36 28.36 66.96 29.08C64.8 33.4 61.2 34.84 56.88 35.56Z"/>
+  </g>
+</svg>

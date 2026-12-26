@@ -2,6 +2,14 @@ package com.watchreader.phone
 
 /** Pure labels used by the book detail page. */
 internal object DetailLabels {
+    fun readingPosition(status: String, chapterTitle: String?, known: Boolean): String = when {
+        known && !chapterTitle.isNullOrBlank() -> "阅读到${chapterTitle.trim()}"
+        known -> "阅读位置已保存"
+        status.startsWith("正在") -> "正在读取阅读位置…"
+        status == "暂无云端进度" -> "暂无阅读记录"
+        else -> "阅读位置尚未确认"
+    }
+
     fun latestChapter(titles: List<String>): String? =
         titles.lastOrNull { it.isNotBlank() }?.trim()
 

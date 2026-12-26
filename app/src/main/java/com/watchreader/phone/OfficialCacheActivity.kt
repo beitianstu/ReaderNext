@@ -24,8 +24,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import java.io.FileInputStream
-import java.io.InterruptedIOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -136,43 +134,22 @@ private fun OfficialCachePage(onClose: () -> Unit, onImported: () -> Unit) {
         message = null
         progress = "准备读取缓存…"
         job = scope.launch {
-            var result: OfficialCache.ImportResult? = null
             try {
                 val imported = runInterruptible(Dispatchers.IO) {
                     OfficialCache.importBook(context, book) { text -> postProgress(text) }
                 }
-                result = imported
-                runInterruptible(Dispatchers.IO) {
-                    try {
-                        FileInputStream(imported.textFile).use { input ->
-                            LibraryFiles.importFrom(
-                                input,
-                                PhoneLibrary.booksDir(context),
-                                LibraryFiles.safeName(book.name),
-                            )
-                        }
-                    } finally {
-                        imported.textFile.delete()
-                    }
-                }
                 Toast.makeText(
                     context,
-                    "已导入《${book.name}》\n${importSummary(imported)}",
+                    "《${book.name}》\n${importSummary(imported)}",
                     Toast.LENGTH_LONG,
                 ).show()
                 onImported()
             } catch (cancelled: CancellationException) {
-                result?.textFile?.delete()
                 message = "已取消，未导入任何书籍"
                 throw cancelled
-            } catch (interrupted: InterruptedIOException) {
-                result?.textFile?.delete()
-                message = "已取消，未导入任何书籍"
             } catch (error: OfficialCache.CacheException) {
-                result?.textFile?.delete()
                 message = error.message ?: "导入失败"
             } catch (ignored: Throwable) {
-                result?.textFile?.delete()
                 message = "导入失败，请稍后重试"
             } finally {
                 busy = false
@@ -262,7 +239,7 @@ private fun OfficialCachePage(onClose: () -> Unit, onImported: () -> Unit) {
                         MochiListSection(header = "导入到手机书库") {
                             MochiListRow(
                                 title = book.name,
-                                subtitle = "只导入已下载且能解密的章节；不覆盖同名书。",
+                                subtitle = "再次导入只补缺少的章节，已导入的章节会保留。",
                             )
                             Column(
                                 modifier = Modifier.fillMaxWidth().padding(16.dp),
@@ -272,7 +249,7 @@ private fun OfficialCachePage(onClose: () -> Unit, onImported: () -> Unit) {
                                     onClick = { startImport(book) },
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Text("导入这本书")
+                                    Text("导入或更新章节")
                                 }
                                 MochiButton(
                                     onClick = { selected = null },
@@ -331,7 +308,9 @@ private fun SectionButton(text: String, onClick: () -> Unit, enabled: Boolean = 
 }
 
 private fun importSummary(result: OfficialCache.ImportResult): String = buildString {
-    append("成功 ").append(result.ok).append(" 章，失败 ").append(result.failed).append(" 章")
+    append(if (result.added == 0) "没有新增章节" else "新增 ${result.added} 章")
+    append("，本地共 ").append(result.ok).append(" 章")
+    if (result.failed > 0) append("，失败 ").append(result.failed).append(" 章")
     if (result.missingKey > 0) append("（缺密钥 ").append(result.missingKey).append("）")
     if (result.corrupt > 0) append("（损坏 ").append(result.corrupt).append("）")
     if (result.duplicates > 0) append("（重复 ").append(result.duplicates).append("）")

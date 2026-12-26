@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.net.Uri
 import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.view.KeyEvent
@@ -74,6 +75,10 @@ import kotlinx.coroutines.withContext
 import ui.feice.mochi.basic.MochiBarButton
 import ui.feice.mochi.basic.MochiButton
 import ui.feice.mochi.basic.MochiButtonStyle
+import ui.feice.mochi.basic.MochiDialog
+import ui.feice.mochi.basic.MochiDialogAction
+import ui.feice.mochi.basic.MochiDialogActionRole
+import kotlinx.collections.immutable.persistentListOf
 import androidx.compose.ui.text.font.FontWeight
 import ui.feice.mochi.basic.MochiSearchBar
 import ui.feice.mochi.basic.MochiSheet
@@ -127,6 +132,7 @@ private const val SearchNav = "fanqie.search"
 private const val GroupTtlMs = 12L * 60 * 60 * 1000
 
 private enum class ChapterEntry { Resume, FirstPage, LastPage }
+private data class ChapterFailure(val message: String, val link: String?, val retry: () -> Unit)
 
 /**
  * 番茄业务控制器：由 PhoneMainActivity 持有，走同一个主壳导航。
@@ -142,6 +148,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
     private lateinit var prefs: SharedPreferences
     private var destroyed = false
 
+    private val meter = ReadingHistory.meter(host)
     private var controlsVisible by mutableStateOf(false)
     private var showToc by mutableStateOf(false)
     private var chapterStart by mutableStateOf(true)
@@ -191,6 +198,8 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
     private var readerOffset by mutableIntStateOf(0)
     private var readerPercent by mutableIntStateOf(0)
     private var chapterLoading by mutableStateOf(false)
+    private var chapterFailure by mutableStateOf<ChapterFailure?>(null)
+    private var chapterRequest = 0
     private var syncStatus by mutableStateOf("尚未同步")
     private var resumeProgress by mutableStateOf<ReadingProgress?>(null)
     private var progressChapterId by mutableStateOf("")
@@ -309,10 +318,14 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
     @Composable
     internal fun FanqieContent(nav: MochiNavigator, rootContent: (@Composable () -> Unit)? = null, onGoHome: () -> Unit) {
         val toast = rememberMochiToastState()
+        val reading = nav.current == RouteReader && !controlsVisible && !showToc && !inlineCommentSheetVisible &&
+            !chapterLoading && chapterFailure == null && chapter != null && chapterBook != null
+        LaunchedEffect(reading) { meter.visible(reading) }
         ReadingSystemBars(nav.current == RouteReader && !controlsVisible)
         LaunchedEffect(Unit) { ensureStarted() }
         LaunchedEffect(sessionRevision) {
             addingBook = null
+            invalidateChapterRequest()
             val directoryPending = chapters.isEmpty() && bookLoadJob?.isActive == true
             val detailsPending = detailsLoading
             if (bookLoading || detailsPending || bookLoadJob?.isActive == true || coverThumbJob?.isActive == true) {
@@ -331,6 +344,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
         LaunchedEffect(nav.current) {
             val previous = currentRoute
             currentRoute = nav.current
+            if (previous != nav.current) invalidateChapterRequest()
             if (previous == RouteBook && nav.current != RouteBook &&
                 nav.current != RouteCover && nav.current != RouteToc
             ) cancelBookLoad()
@@ -380,6 +394,27 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
             }
         }
         MochiToastHost(toast)
+        val failure = chapterFailure
+        MochiDialog(
+            visible = failure != null,
+            onDismissRequest = { chapterFailure = null },
+            title = "章节加载失败",
+            message = failure?.message.orEmpty(),
+            actions = persistentListOf(
+                MochiDialogAction("取消", role = MochiDialogActionRole.Cancel, onClick = { chapterFailure = null }),
+                MochiDialogAction("重试", role = MochiDialogActionRole.Primary, onClick = {
+                    if (failure != null && chapterFailure === failure) failure.retry()
+                }),
+            ).let { actions ->
+                val link = failure?.link
+                if (link == null) actions else actions.add(MochiDialogAction("在番茄官网打开本章", onClick = {
+                    if (chapterFailure === failure) {
+                        chapterFailure = null
+                        openOfficialPage(link)
+                    }
+                }))
+            },
+        )
         ReaderChapterSheet(showToc, selected?.title.orEmpty(), chapters.map { it.title }, chapterIndex,
             onPick = { openChapter(it) }, onDismiss = { showToc = false })
         addingBook?.let { book ->
@@ -925,9 +960,12 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                 MochiListSection { MochiListRow("正在读取目录与进度…", loading = true) }
             }
             if (bookLoadError != null) {
-                MochiListSection(header = "目录读取失败", footer = bookLoadError) {
-                    MochiListRow("暂时无法读取章节", subtitle = bookLoadError, destructive = true)
+                MochiListSection {
+                    MochiListRow("目录读取失败", subtitle = bookLoadError, destructive = true)
                     MochiListButton("重试", onClick = { openBook(book, readNow = false) })
+                    FanqieWeb.book(book.id)?.let { link ->
+                        MochiListButton("在番茄官网查看目录", onClick = { openOfficialPage(link) })
+                    }
                 }
             }
             val detail = details
@@ -1177,6 +1215,8 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
             readerPercent = percent.roundToInt()
             chapterStart = currentReader?.isChapterStartPage ?: (charOffset == 0)
             if (formattingDisplay) return
+            meter.page("fanqie-${content.bookId}", "${content.itemId}:$charOffset",
+                currentReader?.visibleCharacterCount() ?: 0)
             if (restoringReader) {
                 if (chapterEntry != ChapterEntry.LastPage &&
                     ReadingRules.isRestorePlaceholder(restoreAnchor, charOffset)) return
@@ -1546,7 +1586,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
         ) {
             MochiListSection(
                 header = "下载",
-                footer = "复用既有分章断点下载：中断后从已完成章节继续，完成后进入本机书库。",
+                footer = "更新时检查最新目录，只下载本地缺少的章节。暂停后可继续下载。",
             ) {
                 MochiListRow("章节", value = "${chapters.size} 章")
                 if (downloading && isThisJob) {
@@ -1598,7 +1638,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                     enabled = !downloading && book != null && chapters.isNotEmpty(),
                 ) {
                     Text(
-                        if (localFile == null) "开始 / 继续下载" else "重新下载",
+                        if (localFile == null) "开始 / 继续下载" else "更新章节",
                         style = MochiTheme.textStyles.bodyLarge,
                     )
                 }
@@ -1857,7 +1897,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
             return
         }
         if (selected?.id == book.id && currentRoute == RouteBook && chapters.isNotEmpty() &&
-            bookLoadError == null && detailsError == null
+            bookLoadError == null && (readNow || detailsError == null)
         ) {
             if (readNow) loadChapter(chapterIndex, push = true)
             return
@@ -1972,6 +2012,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
     }
 
     private fun cancelBookLoad() {
+        invalidateChapterRequest()
         bookLoadToken++
         progressSyncToken++
         bookLoadJob?.cancel()
@@ -2029,19 +2070,39 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
         loadChapter(index, push = currentRoute != RouteReader, entry = ChapterEntry.FirstPage)
     }
 
+    private fun openOfficialPage(link: String) {
+        try {
+            host.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)).addCategory(Intent.CATEGORY_BROWSABLE))
+        } catch (_: android.content.ActivityNotFoundException) {
+            notice = "没有能打开番茄官网的应用"
+        } catch (_: SecurityException) {
+            notice = "系统不允许打开番茄官网"
+        }
+    }
+
+    private fun invalidateChapterRequest() {
+        chapterRequest++
+        chapterLoading = false
+        chapterFailure = null
+    }
+
     private fun loadChapter(index: Int, push: Boolean, entry: ChapterEntry = ChapterEntry.Resume) {
         readAppearancePreferences()
         val book = selected ?: return
         val target = chapters.getOrNull(index) ?: return
+        val request = ++chapterRequest
+        chapterFailure = null
         if (readerActive) flushCurrentReader()
         val account = session.scope
         val revision = sessionRevision
+        fun current() = !destroyed && request == chapterRequest && account == session.scope &&
+            revision == sessionRevision && selected?.id == book.id && chapters.getOrNull(index)?.id == target.id
         scope.launch {
+            if (!current()) return@launch
             chapterLoading = true
-            fatal = null
             try {
                 val content = session.chapter(book, target)
-                if (account != session.scope || revision != sessionRevision || selected?.id != book.id) return@launch
+                if (!current()) return@launch
                 val built = buildChapterBook(content)
                 val resume = resumeProgress?.takeIf { entry == ChapterEntry.Resume && it.itemId == content.itemId }
                 val restore = resume?.let { ChapterPosition.offset(content, it) } ?: 0
@@ -2064,9 +2125,12 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                 if (push) pendingRoute = RouteReader
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                fatal = FanqieSession.errorText(t)
+                if (!current()) return@launch
+                chapterFailure = ChapterFailure(FanqieSession.errorText(t), FanqieWeb.chapter(target.id)) {
+                    if (current()) loadChapter(index, push, entry)
+                }
             } finally {
-                chapterLoading = false
+                if (request == chapterRequest) chapterLoading = false
             }
         }
     }
@@ -2282,7 +2346,14 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
                     downloadError = "已暂停，已完成章节保留"
                     if (revision == sessionRevision) downloadStates = downloadStates + (book.id to BookStatus.Paused)
                 } else {
-                    downloadFiles = downloadFiles + (book.id to result)
+                    downloadFiles = downloadFiles + (book.id to result.file)
+                    if (selected?.id == book.id && chapters === list) {
+                        val activeId = list.getOrNull(chapterIndex)?.id
+                        chapters = result.directory
+                        val restored = chapters.indexOfFirst { it.id == activeId }
+                        if (restored >= 0) chapterIndex = restored
+                    }
+                    notice = if (result.unchanged) "本地已是最新版本" else "已保存到本地，共 ${result.directory.size} 章"
                     if (revision == sessionRevision) downloadStates = downloadStates + (book.id to BookStatus.Downloaded)
                 }
             } catch (t: Throwable) {
@@ -2353,6 +2424,7 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
     }
 
     fun onHostResume() {
+        meter.foreground(true)
         lastExit = null
         readAppearancePreferences()
         // 从独立阅读/账号页面回来时只刷新本机进度显示，不主动拉云端或下载。
@@ -2360,10 +2432,12 @@ internal class FanqieController(private val host: ComponentActivity) : ContextWr
     }
 
     fun onHostPause() {
+        meter.foreground(false)
         if (readerActive) flushCurrentReader()
     }
 
     fun close() {
+        meter.foreground(false)
         if (readerActive) flushCurrentReader()
         destroyed = true
         prefs.unregisterOnSharedPreferenceChangeListener(syncPreferenceListener)

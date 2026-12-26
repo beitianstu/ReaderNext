@@ -35,16 +35,22 @@ internal object LibraryFiles {
     /** 与旧书库相同的公共扫描目录；/sdcard 根目录不扫，避免翻遍其它 App 的缓存。 */
     val PUBLIC_DIRS = listOf("/sdcard/Download", "/sdcard/Books", "/sdcard/books", "/sdcard/Documents")
 
-    /** SAF 返回的 display name 可能是空串或带路径；统一成可落盘的 .txt 文件名。 */
-    fun safeName(raw: String?): String {
+    /** SAF 返回的显示名可能缺少扩展名，按 MIME 补全。 */
+    fun safeName(raw: String?, mime: String? = null): String {
         val base = (raw ?: "")
             .substringAfterLast('/')
             .substringAfterLast('\\')
             .filter { it.code >= 0x20 && it != '\u007f' }
             .trim()
             .ifEmpty { "导入的书" }
-        val withExt = if (base.endsWith(".txt", true) || base.endsWith(".text", true)) base else "$base.txt"
-        return if (withExt.length <= 96) withExt else withExt.take(92) + ".txt"
+        val format = BookFormat.fromName(base)
+        val suffix = if (format != null) "." + base.substringAfterLast('.') else
+            "." + (BookFormat.fromMime(mime) ?: BookFormat.TXT).extension
+        val stem = if (format != null) base.dropLast(suffix.length) else base
+        val cut = stem.take(96 - suffix.length).trimEnd().let {
+            if (it.lastOrNull()?.isHighSurrogate() == true) it.dropLast(1) else it
+        }
+        return cut.ifEmpty { "导入的书" } + suffix
     }
 
     /**
@@ -55,9 +61,11 @@ internal object LibraryFiles {
         val temp = File.createTempFile("import-", ".part", dir)
         try {
             copyInto(temp, input)
-            if (temp.length() <= 512L) {
-                throw IOException("文件为空或过小（书库只收录大于 512 字节的 TXT）")
+            val format = BookFormat.fromName(base)
+            if (format == null || temp.length() <= format.minExclusive) {
+                throw IOException(if (format == BookFormat.TXT) "TXT 需大于 512 字节" else "文件为空或格式不支持")
             }
+            format.checkHeader(temp)
             if (Thread.currentThread().isInterrupted) {
                 throw InterruptedIOException("导入已取消")
             }
@@ -163,33 +171,35 @@ internal object PhoneLibrary {
             LibraryFiles.PUBLIC_DIRS.map(::File).filter { it.isDirectory }.forEach { dirs += it }
         }
 
-        val unique = LinkedHashMap<String, Book.Candidate>()
+        val unique = LinkedHashMap<String, File>()
         for (dir in dirs) {
-            for (candidate in Book.scan(dir, true)) {
-                unique.putIfAbsent(candidate.file.absolutePath, candidate)
-            }
+            dir.walkTopDown().onEnter { it == dir || (!it.name.startsWith(".") && !Files.isSymbolicLink(it.toPath())) }
+                .filter { file ->
+                    file.isFile && !file.name.startsWith(".") &&
+                        BookFormat.fromName(file.name)?.let { file.length() > it.minExclusive } == true
+                }.forEach { unique.putIfAbsent(it.absolutePath, it) }
         }
 
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val cacheDir = indexDir(context)
         return unique.values
-            .sortedByDescending { it.file.lastModified() }
-            .map { candidate ->
-                val parsed = Book.parseName(candidate.file.name)
-                val local = LocalBookAssets.info(candidate.file)
+            .sortedByDescending(File::lastModified)
+            .map { file ->
+                val parsed = Book.parseName(file.name)
+                val local = LocalBookAssets.info(file)
                 PhoneBook(
-                    file = candidate.file,
-                    title = local?.title ?: parsed[0].ifEmpty { candidate.file.name },
+                    file = file,
+                    title = local?.title ?: parsed[0].ifEmpty { file.name },
                     author = local?.author ?: parsed.getOrNull(1).orEmpty(),
-                    size = candidate.size,
-                    percent = percent(prefs, cacheDir, candidate.file),
-                    coverFile = LocalBookAssets.coverFile(candidate.file),
+                    size = file.length(),
+                    percent = percent(prefs, cacheDir, file),
+                    coverFile = LocalBookAssets.coverFile(file),
                 )
             }
     }
 
     /**
-     * 把 SAF 选中的 TXT 复制进私有 files/books。临时文件唯一、提交不覆盖；
+     * 把 SAF 选中的书 复制进私有 files/books。临时文件唯一、提交不覆盖；
      * 失败只删本次临时文件，原有书籍不受影响；返回最终文件名。
      */
     fun importBook(context: Context, uri: Uri): String {
@@ -197,13 +207,16 @@ internal object PhoneLibrary {
         val displayName = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) cursor.getString(0) else null
         }
-        val base = LibraryFiles.safeName(displayName)
+        val base = LibraryFiles.safeName(displayName, resolver.getType(uri))
         val input = resolver.openInputStream(uri) ?: throw IOException("无法读取所选文件")
         return input.use { LibraryFiles.importFrom(it, booksDir(context), base) }
     }
 
     /** 与旧 ReaderActivity/MainActivity 完全相同的进度键：progress.<缓存 id>。 */
     private fun percent(prefs: SharedPreferences, indexDir: File, file: File): Float {
+        if (BookFormat.fromName(file.name) == BookFormat.PDF) {
+            return prefs.getFloat(PdfProgress.percentKey(file), 0f).coerceIn(0f, 100f)
+        }
         val raw = prefs.getString("progress." + Book.cacheId(file), null) ?: return 0f
         return try {
             val parts = raw.split('|')

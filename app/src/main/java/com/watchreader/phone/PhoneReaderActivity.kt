@@ -83,6 +83,8 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
     private var restoreAnchor = 0
     private var destroyed = false
 
+    private val meter by lazy { ReadingHistory.meter(this) }
+    private var reportBook = ""
     private var controlsVisible by mutableStateOf(false)
     private var passiveHeader by mutableStateOf("")
     private var loading by mutableStateOf(true)
@@ -208,6 +210,8 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
     private fun PhoneReaderHost(palette: ReadingPalette) {
         val nav = rememberMochiNavigator(RouteRead)
         var showToc by remember { mutableStateOf(false) }
+        val reading = nav.current == RouteRead && !showToc && !controlsVisible && !loading && loadError == null
+        LaunchedEffect(reading) { meter.visible(reading) }
         ReadingSystemBars(nav.current == RouteRead && !controlsVisible)
         androidx.activity.compose.BackHandler(nav.current == RouteRead && controlsVisible) { controlsVisible = false }
 
@@ -396,6 +400,7 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
 
     override fun onResume() {
         super.onResume()
+        meter.foreground(true)
         if (::prefs.isInitialized) {
             volumePageTurnState = prefs.getBoolean(
                 ReadingAppearance.KEY_VOLUME_PAGE_TURN,
@@ -484,7 +489,7 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
             loadError = null
             try {
                 val dir = PhoneLibrary.indexDir(this@PhoneReaderActivity)
-                val opened = runInterruptible(Dispatchers.IO) {
+                val (opened, reportId) = runInterruptible(Dispatchers.IO) {
                     val source = if (BookFormat.fromName(file.name) == BookFormat.EPUB) {
                         EpubText.cachedFile(file, dir) {
                             runOnUiThread { if (!destroyed) loadPhase = "正在整理 EPUB…" }
@@ -493,9 +498,10 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
                     BookCache.open(source, dir) { phase ->
                         val text = if (phase == Book.LoadPhase.BUILD_INDEX) "正在建立索引…" else "正在加载…"
                         runOnUiThread { if (!destroyed) loadPhase = text }
-                    }
+                    } to (LocalBookAssets.info(file)?.bookId?.takeIf { it.startsWith("fanqie-") } ?: Book.cacheId(file))
                 }
                 if (destroyed) return@launch
+                reportBook = reportId
                 book = opened
                 reader.setPageCacheDir(dir)
                 bookTitle = Book.parseName(file.name)[0].ifEmpty { file.name }
@@ -632,6 +638,8 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
             // 显示设置里的字号/字体/行距重排不是阅读翻页：不写 offset、不改时间戳、不通知云端。
             return
         }
+        // A restored position inside the first page may legitimately lay out at offset zero.
+        meter.page(reportBook, charOffset.toString(), reader.visibleCharacterCount())
         if (!progressLoaded && restoreAnchor > 0) {
             if (ReadingRules.isRestorePlaceholder(restoreAnchor, charOffset)) {
                 // setBook 的初始页：只刷新显示，不写回，避免把旧进度冲成 0
@@ -676,6 +684,7 @@ class PhoneReaderActivity : ComponentActivity(), ReaderView.Listener {
     }
 
     override fun onPause() {
+        meter.foreground(false)
         super.onPause()
         saveProgress(sync = true)
         if (autoSyncOnExit) downloaded?.flush()

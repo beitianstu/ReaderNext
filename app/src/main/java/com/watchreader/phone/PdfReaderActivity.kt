@@ -67,6 +67,7 @@ class PdfReaderActivity : ComponentActivity() {
     private var server: Messenger? = null
     private var count by mutableIntStateOf(0)
     private var page by mutableIntStateOf(0)
+    private val meter by lazy { ReadingHistory.meter(this) }
     private var frame by mutableStateOf<Bitmap?>(null)
     private var error by mutableStateOf<String?>(null)
     private var generation = 0
@@ -186,6 +187,16 @@ class PdfReaderActivity : ComponentActivity() {
         return super.dispatchKeyEvent(event)
     }
 
+    override fun onResume() {
+        super.onResume()
+        meter.foreground(true)
+    }
+
+    override fun onPause() {
+        meter.foreground(false)
+        super.onPause()
+    }
+
     override fun onDestroy() {
         closed = true
         if (bound) unbindService(connection)
@@ -198,6 +209,12 @@ class PdfReaderActivity : ComponentActivity() {
     private fun PdfContent(title: String) {
         val seek = rememberMochiSheetState(listOf(MochiSheetDetent.Medium))
         var draft by remember { mutableIntStateOf(0) }
+        var seeking by remember { mutableStateOf(false) }
+        val readable = !seeking && frame != null && error == null
+        androidx.compose.runtime.LaunchedEffect(readable, page) {
+            if (readable) source?.let { meter.page(Book.cacheId(it), page.toString(), 0) }
+            meter.visible(readable)
+        }
         val available = server != null && count > 0
         Column(Modifier.fillMaxSize().background(MochiDefaults.groupedBackground()).navigationBarsPadding()) {
             MochiTitleBar(
@@ -205,7 +222,7 @@ class PdfReaderActivity : ComponentActivity() {
                 subtitle = if (count > 0) "第 ${page + 1} / $count 页" else "PDF",
                 navigationIcon = { MochiBackButton(onClick = { finish() }) },
                 actions = if (available && count > 1) {
-                    { MochiBarButton("跳页", onClick = { draft = page; seek.show() }) }
+                    { MochiBarButton("跳页", onClick = { draft = page; seeking = true; seek.show() }) }
                 } else null,
             )
             Box(Modifier.weight(1f).fillMaxWidth().clipToBounds(), contentAlignment = Alignment.Center) {
@@ -229,9 +246,9 @@ class PdfReaderActivity : ComponentActivity() {
             }
         }
         if (count > 1) {
-            MochiSheet(state = seek, onDismiss = { seek.hide() }) {
+            MochiSheet(state = seek, onDismiss = { seeking = false; seek.hide() }) {
                 MochiSheetHeader("跳到指定页", actions = {
-                    MochiBarButton("跳转", onClick = { moveTo(draft); seek.hide() })
+                    MochiBarButton("跳转", onClick = { moveTo(draft); seeking = false; seek.hide() })
                 })
                 MochiSheetContent {
                     MochiListSection {

@@ -17,6 +17,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
@@ -62,9 +63,13 @@ class CookieLoginActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         mochiEnableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() { exit(false) }
+        })
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setContent {
-            ReadingAppTheme(intent.getStringExtra(ReadingAppearance.KEY_THEME)) {
+            // WebView must not enter glass sampling/offscreen rendering on Vulkan devices.
+            ReadingAppTheme(intent.getStringExtra(ReadingAppearance.KEY_THEME), allowGlass = false) {
                 Column(Modifier.fillMaxSize().background(MochiDefaults.groupedBackground()).navigationBarsPadding().imePadding()) {
                     MochiTitleBar(
                         title = "官网登录",
@@ -240,12 +245,6 @@ class CookieLoginActivity : ComponentActivity() {
             setResult(if (saved) Activity.RESULT_OK else Activity.RESULT_CANCELED)
             finish()
         }
-    }
-
-    @Deprecated("targetSdk 29 back handling")
-    override fun onBackPressed() {
-        // Returning cancels the attempt instead of leaving a hidden authenticated web session.
-        exit(false)
     }
 
     override fun onDestroy() {

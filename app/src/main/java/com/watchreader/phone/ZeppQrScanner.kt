@@ -3,6 +3,7 @@ package com.watchreader.phone
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
@@ -12,27 +13,28 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.media.ImageReader
+import android.net.Uri
 import android.os.Handler
+import android.provider.Settings
 import android.os.HandlerThread
 import android.view.Surface
 import android.view.TextureView
-import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -46,17 +48,25 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.util.concurrent.atomic.AtomicBoolean
 import ui.feice.mochi.basic.MochiBarButton
 import ui.feice.mochi.basic.MochiButton
 import ui.feice.mochi.basic.Text
+import ui.feice.mochi.theme.MochiDefaults
 import ui.feice.mochi.theme.MochiTheme
 
 /**
  * Lightweight Camera2 QR scanner for Zepp watch pairing codes (`RN:<port>:<key>`).
- * Uses zero third-party camera/ML dependencies and works offline on any Android 10+ device.
+ * Decodes pairing codes on-device without a network connection.
  */
 @Composable
 internal fun ZeppQrScannerOverlay(
@@ -65,88 +75,99 @@ internal fun ZeppQrScannerOverlay(
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
-    var hasPermission by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-        )
-    }
-    var cameraError by remember { mutableStateOf<String?>(null) }
+    val activity = LocalActivity.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    fun cameraGranted() = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+        PackageManager.PERMISSION_GRANTED
 
+    var hasPermission by remember { mutableStateOf(cameraGranted()) }
+    var permissionDenied by remember { mutableStateOf(false) }
+    var cameraError by remember { mutableStateOf<String?>(null) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasPermission = granted
-        if (!granted) cameraError = "未授权相机权限，请使用下方手动输入配对码"
+        permissionDenied = !granted
     }
-
     LaunchedEffect(Unit) {
         if (!hasPermission) launcher.launch(Manifest.permission.CAMERA)
     }
-    BackHandler(onBack = onClose)
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) hasPermission = cameraGranted()
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    val scanning = hasPermission && cameraError == null
+    val openSettings = permissionDenied && activity != null &&
+        !ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.CAMERA)
 
-    Box(
-        Modifier
-            .fillMaxSize()
-            .background(Color.Black)
+    Dialog(
+        onDismissRequest = onClose,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
-        if (hasPermission && cameraError == null) {
-            Camera2QrPreview(
-                context = context,
-                onScanned = onScanned,
-                onError = { cameraError = it },
-                modifier = Modifier.fillMaxSize(),
-            )
-            // Centered viewfinder frame
-            Box(
-                Modifier
-                    .align(Alignment.Center)
-                    .size(240.dp)
-                    .border(2.dp, Color.White.copy(alpha = 0.85f), RoundedCornerShape(16.dp))
-            )
-        } else {
-            Column(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(horizontal = 32.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
+        Column(
+            Modifier.fillMaxSize().background(MochiDefaults.groupedBackground())
+                .systemBarsPadding().displayCutoutPadding(),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
+                MochiBarButton("关闭", onClick = onClose)
                 Text(
-                    cameraError ?: "正在请求相机权限…",
-                    style = MochiTheme.textStyles.bodyLarge,
-                    color = Color.White,
+                    "扫描手表配对二维码",
+                    modifier = Modifier.weight(1f),
+                    style = MochiTheme.textStyles.titleSmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-        }
-
-        // Top bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            MochiBarButton("关闭", onClick = onClose)
-            Text("扫描手表配对二维码", style = MochiTheme.textStyles.titleSmall, color = Color.White)
-            Spacer(Modifier.size(56.dp))
-        }
-
-        // Bottom hint & manual code button
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 24.dp, vertical = 24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Text(
-                "在手表 WatchReader「接收 → 扫码配对」页面对准二维码",
-                style = MochiTheme.textStyles.bodySmall,
-                color = Color.White.copy(alpha = 0.85f),
-            )
-            Spacer(Modifier.height(14.dp))
-            MochiButton(onClick = onManualInput, modifier = Modifier.fillMaxWidth()) {
-                Text("手动输入配对码", style = MochiTheme.textStyles.bodyLarge)
+            BoxWithConstraints(
+                Modifier.weight(1f).fillMaxWidth().then(
+                    if (scanning) Modifier.background(Color.Black) else Modifier
+                ),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (scanning) {
+                    Camera2QrPreview(
+                        context = context,
+                        onScanned = onScanned,
+                        onError = { cameraError = it },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    val frame = minOf(240.dp, maxWidth * 0.8f, maxHeight * 0.8f)
+                    Box(Modifier.size(frame).border(2.dp, Color.White, RoundedCornerShape(16.dp)))
+                } else {
+                    Text(
+                        cameraError ?: if (permissionDenied) "扫码需要相机权限" else "正在请求相机权限…",
+                        modifier = Modifier.padding(horizontal = 24.dp),
+                        style = MochiTheme.textStyles.bodyLarge,
+                    )
+                }
+            }
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (scanning) {
+                    Text("对准手表「接收 → 扫码配对」中的二维码", style = MochiTheme.textStyles.bodySmall)
+                } else if (permissionDenied && !hasPermission) {
+                    MochiButton(
+                        onClick = {
+                            if (openSettings) {
+                                context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.fromParts("package", context.packageName, null)))
+                            } else launcher.launch(Manifest.permission.CAMERA)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(if (openSettings) "去设置授权" else "允许使用相机")
+                    }
+                }
+                MochiButton(onClick = onManualInput, modifier = Modifier.fillMaxWidth()) {
+                    Text("手动输入配对码", style = MochiTheme.textStyles.bodyLarge)
+                }
             }
         }
     }
@@ -174,7 +195,7 @@ private fun Camera2QrPreview(
             TextureView(ctx).apply {
                 surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-                        state.open(context, surface, onError) { luma, w, h, rowStride ->
+                        state.open(context, surface, { message -> post { onError(message) } }) { luma, w, h, rowStride ->
                             if (delivered.get() || !busy.compareAndSet(false, true)) return@open
                             try {
                                 val text = ZeppQrDecoder.decodeLuma(luma, w, h, rowStride)

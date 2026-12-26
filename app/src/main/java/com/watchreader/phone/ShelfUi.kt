@@ -274,6 +274,7 @@ internal fun ShelfGridScreen(
     actionNavId: String? = null,
     onAction: (() -> Unit)? = null,
     onBack: (() -> Unit)? = null,
+    onReport: (() -> Unit)? = null,
     @Suppress("UNUSED_PARAMETER") reserveBottomBar: Boolean = false,
     @Suppress("UNUSED_PARAMETER") selectedTab: Int? = null,
     @Suppress("UNUSED_PARAMETER") onSelectTab: (Int) -> Unit = {},
@@ -296,6 +297,7 @@ internal fun ShelfGridScreen(
         }
     val navigationIcon: (@Composable () -> Unit)? =
         onBack?.let { back -> { MochiBackButton(onClick = back) } }
+            ?: onReport?.let { open -> { MochiBarButton("报告", onClick = open, navId = "phone.home.report") } }
 
     val scrollEdgeBlurEnabled = MochiTheme.materials.scrollEdge != null
     Box(Modifier.fillMaxSize().background(MochiDefaults.groupedBackground())) {

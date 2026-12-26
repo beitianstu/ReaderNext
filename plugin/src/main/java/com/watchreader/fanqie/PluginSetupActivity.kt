@@ -2,6 +2,7 @@ package com.watchreader.fanqie
 
 import com.watchreader.phone.ReadingAppTheme
 import com.watchreader.phone.ReadingAppearance
+import com.watchreader.phone.AppAppearance
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -108,7 +109,11 @@ class MochiPluginSetupActivity : ComponentActivity() {
 
     @Composable
     private fun PluginTheme(content: @Composable () -> Unit) {
-        ReadingAppTheme(if (trusted) intent.getStringExtra(ReadingAppearance.KEY_THEME) else ReadingAppearance.DEFAULT_THEME) {
+        ReadingAppTheme(
+            themeKey = if (trusted) intent.getStringExtra(ReadingAppearance.KEY_THEME) else ReadingAppearance.DEFAULT_THEME,
+            styleKey = if (trusted) AppAppearance.normalizeStyle(intent.getStringExtra(AppAppearance.KEY_STYLE)) else AppAppearance.DEFAULT_STYLE,
+            scrollBlur = trusted && intent.getBooleanExtra(AppAppearance.KEY_BLUR, AppAppearance.DEFAULT_BLUR),
+        ) {
             ProvideMochiOverscroll { content() }
         }
     }
@@ -184,7 +189,8 @@ class MochiPluginSetupActivity : ComponentActivity() {
                         enabled = !busy,
                         onClick = {
                             if (!busy) webLogin.launch(Intent(this@MochiPluginSetupActivity, CookieLoginActivity::class.java)
-                                .putExtra(ReadingAppearance.KEY_THEME, intent.getStringExtra(ReadingAppearance.KEY_THEME)))
+                                .putExtra(ReadingAppearance.KEY_THEME, intent.getStringExtra(ReadingAppearance.KEY_THEME))
+                                .putExtra(AppAppearance.KEY_STYLE, AppAppearance.normalizeStyle(intent.getStringExtra(AppAppearance.KEY_STYLE))))
                         },
                     )
                     MochiListRow(

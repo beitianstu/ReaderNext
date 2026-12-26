@@ -11,10 +11,6 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
 
-    <uses-feature
-        android:name="android.hardware.type.watch"
-        android:required="false" />
-
     <!-- 与手表插件保持同一 applicationId / authority / 证书，主程序的 pin 与调用方校验不变 -->
     <application
         android:allowBackup="false"

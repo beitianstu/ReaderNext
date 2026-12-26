@@ -215,6 +215,7 @@ private fun PhoneApp(
                         when (RootTab.entries[index]) {
                             RootTab.Home -> MochiNavHost(homeNav, Modifier.fillMaxSize()) { route ->
                                 when (route) {
+                                    "report" -> ReadingReportPage { homeNav.pop() }
                                     ZeppTransferRoute -> ZeppTransferPage(
                                         books = zeppBooks,
                                         onBack = { homeNav.pop() },
@@ -223,6 +224,7 @@ private fun PhoneApp(
                                     else -> LibraryPage(
                                         revision = revision,
                                         onMessage = { toast.show(it) },
+                                        onReport = { homeNav.push("report") },
                                         onOpenZeppTransfer = { localTxt ->
                                             zeppBooks = localTxt
                                             homeNav.push(ZeppTransferRoute)
@@ -247,6 +249,7 @@ private fun PhoneApp(
 private fun LibraryPage(
     revision: Int,
     onMessage: (String) -> Unit,
+    onReport: () -> Unit,
     onOpenZeppTransfer: (List<PhoneBook>) -> Unit,
 ) {
     val context = LocalContext.current
@@ -320,6 +323,7 @@ private fun LibraryPage(
         subtitle = subtitle,
         actionLabel = "导入",
         actionNavId = "phone.home.import",
+        onReport = onReport,
         onAction = { showImport = true },
         reserveBottomBar = true,
         state = gridState,

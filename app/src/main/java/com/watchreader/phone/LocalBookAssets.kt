@@ -125,6 +125,13 @@ internal object LocalBookAssets {
     }
 
     @Synchronized
+    fun registerCache(file: File, title: String, id: String) {
+        val old = info(file)
+        if (old?.bookId == "fanqie-$id" && old.title == title) return
+        writeMetadata(file, title, old?.author.orEmpty(), "fanqie-$id")
+    }
+
+    @Synchronized
     private fun writeMetadata(file: File, title: String, author: String, id: String) {
         val json = "{\"schema\":1,\"title\":${jsonQuote(title)},\"author\":${jsonQuote(author)},\"bookId\":${jsonQuote(id)}}"
         val target = metadata(file).toPath().toAbsolutePath()

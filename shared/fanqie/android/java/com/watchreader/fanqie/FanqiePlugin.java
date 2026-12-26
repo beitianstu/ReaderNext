@@ -22,7 +22,11 @@ public final class FanqiePlugin implements ReaderPlugin {
     public interface Transport { JSONObject call(String host,String path,String query,byte[] body,Map<String,String> headers)throws Exception; }
     private final Transport transport;
     public FanqiePlugin(CredentialStore store)throws Exception {this(store,new HttpsTransport());}
-    FanqiePlugin(CredentialStore store,Transport transport)throws Exception {this.store=store;this.transport=transport;cookie=store.get("cookie");String saved=store.get("device");if(!saved.isEmpty()){JSONObject j=new JSONObject(saved);device=j.optString("device_id","0");iid=j.optString("iid","0");}}
+    FanqiePlugin(CredentialStore store,Transport transport)throws Exception {this.store=store;this.transport=transport;
+        // Revalidate older imports so request headers never travel as login cookies.
+        String storedCookie = store.get("cookie");
+        cookie = storedCookie.isEmpty() ? "" : CredentialStore.parseCookie(storedCookie);
+        String saved=store.get("device");if(!saved.isEmpty()){JSONObject j=new JSONObject(saved);device=j.optString("device_id","0");iid=j.optString("iid","0");}}
     private FanqiePlugin(FanqiePlugin ready){store=ready.store;transport=ready.transport;cookie=ready.cookie;device=ready.device;iid=ready.iid;keyVersion=ready.keyVersion;contentKey=ready.contentKey.clone();}
     /** Initialize once, then confine each mutable chapter/key session to one worker thread. */
     synchronized FanqiePlugin chapterSession()throws Exception{requireLogin();ensureDevice();if(contentKey==null)negotiateKey();return new FanqiePlugin(this);}
@@ -37,11 +41,43 @@ public final class FanqiePlugin implements ReaderPlugin {
     private static String first(JSONObject j,String... keys){for(String k:keys){String s=j.optString(k,"");if(!s.isEmpty()&&!s.equals("null"))return s;}return "";}
     private static JSONObject object(JSONObject j,String key){JSONObject d=j.optJSONObject(key);return d==null?new JSONObject():d;}
     private static JSONArray array(JSONObject j,String key){JSONArray a=j.optJSONArray(key);return a==null?new JSONArray():a;}
-    private static void check(JSONObject j)throws Exception {int c=j.optInt("code",j.optInt("Code",-1));if(c!=0){if(c==103006)throw new Exception("登录已失效，请重新导入 Cookie");throw new Exception("番茄接口错误 "+c);}}
-    private JSONObject web(String path,Map<String,String> p,JSONObject body)throws Exception {
-        requireLogin();Map<String,String> h=new LinkedHashMap<>();h.put("Cookie",cookie);h.put("User-Agent","Mozilla/5.0");h.put("Referer","https://fanqienovel.com/");JSONObject j=transport.call(WEB,path,query(p),body==null?null:DesktopSigner.utf(body.toString()),h);
-        if(path.equals("/passport/account/info/v2/")){if(!"success".equals(j.optString("message")))throw new Exception("登录已失效，请重新导入 Cookie");}else check(j);return object(j,"data");
+    private static final String ACCOUNT_PATH = "/passport/account/info/v2/";
+
+    private static final class LoginExpired extends Exception {
+        LoginExpired() { super("登录已失效，请重新导入 Cookie"); }
     }
+
+    private static final class ApiError extends Exception {
+        final int code;
+        ApiError(int code) {
+            super("番茄接口错误 " + code);
+            this.code = code;
+        }
+    }
+
+    private static void check(JSONObject response) throws Exception {
+        int code = response.optInt("code", response.optInt("Code", -1));
+        if (code == 103006) throw new LoginExpired();
+        if (code != 0) throw new ApiError(code);
+    }
+
+    private JSONObject web(String path, Map<String,String> p, JSONObject body) throws Exception {
+        requireLogin();
+        Map<String,String> headers = params("Cookie", cookie, "User-Agent", "Mozilla/5.0",
+            "Referer", "https://fanqienovel.com/");
+        JSONObject response = transport.call(WEB, path, query(p),
+            body == null ? null : DesktopSigner.utf(body.toString()), headers);
+        if (ACCOUNT_PATH.equals(path)) {
+            if (!"success".equals(response.optString("message"))) {
+                if (object(response, "data").optInt("error_code", -1) == 13) throw new LoginExpired();
+                throw new Exception("番茄账号查询失败，请稍后重试");
+            }
+            return response.getJSONObject("data");
+        }
+        check(response);
+        return object(response, "data");
+    }
+
     private synchronized void ensureDevice()throws Exception {
         if(!device.equals("0")&&!iid.equals("0"))return;
         JSONObject header=new JSONObject();Object[][] props={{"display_name","novelapp"},{"aid",1967},{"app_name","novelapp"},{"package","com.dragon.read"},{"update_version_code",68132},{"manifest_version_code",68132},{"version_code",68132},{"version_name","6.8.1.32"},{"channel","official"},{"device_model","NX551J"},{"device_brand","nubia"},{"device_manufacturer","nubia"},{"device_platform","android"},{"os_version","6.0.1"},{"os_api",23},{"language","zh"},{"region","CN"},{"resolution","1080x1920"},{"dpi",420},{"cdid",UUID.randomUUID().toString()},{"openudid",UUID.randomUUID().toString().replace("-","").substring(0,16)}};
@@ -57,9 +93,30 @@ public final class FanqiePlugin implements ReaderPlugin {
         JSONObject j=transport.call(search?WEB:APP,path,q,b,h);check(j);return j;
     }
     private JSONObject appData(String path,Map<String,String> p,JSONObject b)throws Exception {return object(app(path,p,b,false),"data");}
-    private void ensureShelf()throws Exception {
-        if(shelf==null||System.currentTimeMillis()-shelfAt>120000){JSONObject d=web("/reading/bookapi/bookshelf/info/v:version/",params("aid","1967","iid","0","version_code","57700","update_version_code","57700"),null);shelf=array(d,"book_shelf_info");shelfAt=System.currentTimeMillis();}
+    private void ensureShelf() throws Exception {
+        if (shelf != null && System.currentTimeMillis() - shelfAt <= 120000) return;
+
+        JSONObject data;
+        try {
+            data = web("/reading/bookapi/bookshelf/info/v:version/", params(
+                "aid", "1967", "iid", "0", "version_code", "57700", "update_version_code", "57700"), null);
+        } catch (ApiError error) {
+            if (error.code != 101119) throw error;
+            try {
+                web(ACCOUNT_PATH, params("aid", "1967"), null);
+            } catch (LoginExpired expired) {
+                throw expired;
+            } catch (EmptyResponse empty) {
+                throw new IOException("番茄云书架读取失败（101119），账号查询也返回空响应，登录状态未知");
+            } catch (Exception accountError) {
+                throw new Exception("番茄云书架读取失败（101119），暂时无法确认登录状态，请稍后重试", accountError);
+            }
+            throw new Exception("番茄账号已登录，但云书架读取失败（101119），请稍后重试", error);
+        }
+        shelf = data.getJSONArray("book_shelf_info");
+        shelfAt = System.currentTimeMillis();
     }
+
     private static String shelfGroup(JSONObject row){String id=first(row,"group_id");return id.isEmpty()||id.equals("0")?"@ungrouped":id;}
     public List<ShelfGroup> shelfGroups()throws Exception {
         ensureShelf();Map<String,Integer> counts=new LinkedHashMap<>();Map<String,String> names=new HashMap<>();Set<String> seen=new HashSet<>();
@@ -71,26 +128,28 @@ public final class FanqiePlugin implements ReaderPlugin {
         ensureShelf();List<String> filtered=new ArrayList<>();Set<String> seen=new HashSet<>();for(int i=0;i<shelf.length();i++){JSONObject row=shelf.getJSONObject(i);String id=row.optString("book_id");if((group.isEmpty()||group.equals(shelfGroup(row)))&&seen.add(id))filtered.add(id);}
         int start=cursor.isEmpty()?0:Integer.parseInt(cursor);if(start<0||start>filtered.size())throw new Exception("书架分页已变化，请重新打开分类");int end=Math.min(start+20,filtered.size());JSONArray ids=new JSONArray();for(int i=start;i<end;i++)ids.put(filtered.get(i));
         if(ids.length()==0)return new Page<>(new ArrayList<>(),"",false);
-        JSONObject metadata=web("/api/book/simple/info",params(),new JSONObject().put("book_ids",ids));JSONArray rows=array(metadata,"bookList");Map<String,JSONObject> byId=new HashMap<>();for(int i=0;i<rows.length();i++){JSONObject b=rows.getJSONObject(i);byId.put(b.optString("book_id"),b);}
+        JSONObject metadata=web("/api/book/simple/info",params(),new JSONObject().put("book_ids",ids));JSONArray rows=metadata.getJSONArray("bookList");Map<String,JSONObject> byId=new HashMap<>();for(int i=0;i<rows.length();i++){JSONObject b=rows.getJSONObject(i);byId.put(b.optString("book_id"),b);}
         List<BookInfo> books=new ArrayList<>();for(int i=0;i<ids.length();i++){String id=ids.getString(i);JSONObject b=byId.get(id);books.add(new BookInfo(id,b==null?id:first(b,"book_name","title"),b==null?"":first(b,"author","author_name")));}return new Page<>(books,Integer.toString(end),end<filtered.size());
     }
     public BookDetails details(BookInfo book)throws Exception {
         if(!book.id.matches("[0-9]+"))throw new Exception("无效书籍编号");
         JSONObject data=web("/api/bookshelf/multidetail",params(),new JSONObject().put("books",new JSONArray().put(new JSONObject().put("book_id",book.id).put("item_id","0"))));
-        JSONArray rows=array(data,"detail_list");for(int i=0;i<rows.length();i++){JSONObject row=rows.getJSONObject(i);if(!book.id.equals(row.optString("book_id")))continue;String title=first(row,"book_name"),author=first(row,"author_name","author");return new BookDetails(new BookInfo(book.id,title.isEmpty()?book.title:title,author.isEmpty()?book.author:author),plain(row.optString("abstract")),first(row,"thumb_url"),"",row.optInt("serial_count",0));}
+        JSONArray rows=data.getJSONArray("detail_list");for(int i=0;i<rows.length();i++){JSONObject row=rows.getJSONObject(i);if(!book.id.equals(row.optString("book_id")))continue;String title=first(row,"book_name"),author=first(row,"author_name","author");return new BookDetails(new BookInfo(book.id,title.isEmpty()?book.title:title,author.isEmpty()?book.author:author),plain(row.optString("abstract")),first(row,"thumb_url"),"",row.optInt("serial_count",0));}
         throw new Exception("这本书暂时没有详情");
     }
     public Page<BookInfo> search(String keyword,String cursor)throws Exception {
         if(keyword.trim().isEmpty())throw new Exception("请输入书名或作者");JSONObject state=cursor.isEmpty()?new JSONObject():new JSONObject(cursor);
         JSONObject j=app("/reading/bookapi/search/tab/v",params("query",keyword,"passback",state.optString("passback","0"),"offset",state.optString("offset","0"),"selected_items","","tab_type","1"),null,true);
-        JSONArray tabs=array(j,"search_tabs");JSONObject tab=null;for(int i=0;i<tabs.length();i++){JSONObject t=tabs.getJSONObject(i);if(t.optInt("tab_type")==1){tab=t;break;}}if(tab==null)throw new Exception("搜索响应格式已变化");
+        JSONArray tabs=array(j,"search_tabs");JSONObject tab=null;for(int i=0;i<tabs.length();i++){JSONObject t=tabs.getJSONObject(i);if(t.optInt("tab_type")==1){tab=t;break;}}if(tab==null)throw new Exception("番茄搜索响应格式已变化");
         List<BookInfo> books=new ArrayList<>();Set<String> seen=new HashSet<>();JSONArray cells=array(tab,"data");for(int i=0;i<cells.length();i++){JSONObject cell=cells.getJSONObject(i);if(cell.optInt("show_type")!=110)continue;JSONArray a=array(cell,"book_data");for(int k=0;k<a.length();k++){JSONObject b=a.getJSONObject(k);String id=first(b,"book_id");if(!id.isEmpty()&&seen.add(id))books.add(new BookInfo(id,plain(first(b,"book_name","original_book_name")),b.optString("author")));}}
         String next=new JSONObject().put("passback",tab.optString("passback","0")).put("offset",tab.optString("next_offset","0")).toString();
         return new Page<>(books,next,truth(tab.opt("has_more"))&&!books.isEmpty()&&!next.equals(cursor));
     }
     private static boolean truth(Object x){return Boolean.TRUE.equals(x)||"1".equals(String.valueOf(x))||"true".equals(String.valueOf(x));}
     public List<ChapterInfo> directory(String book)throws Exception {
-        JSONObject d=appData("/reading/bookapi/directory/all_items/v/",params("book_id",book),null);JSONArray a=array(d,"item_data_list");if(a.length()==0)a=array(d,"catalog_data");List<ChapterInfo> chapters=new ArrayList<>();
+        JSONObject d=appData("/reading/bookapi/directory/all_items/v/",params("book_id",book),null);JSONArray a=d.optJSONArray("item_data_list"),catalog=d.optJSONArray("catalog_data");
+        if(a==null&&catalog==null)throw new Exception("番茄目录响应格式已变化");
+        if(a==null||(a.length()==0&&catalog!=null))a=catalog;List<ChapterInfo> chapters=new ArrayList<>();
         for(int i=0;i<a.length();i++){JSONObject v=a.getJSONObject(i);String id=first(v,"item_id","itemId");if(id.matches("[0-9]+"))chapters.add(new ChapterInfo(id,first(v,"title","chapter_name"),v.optString("content_md5")));}if(chapters.isEmpty())throw new Exception("这本书暂时没有可读章节");return chapters;
     }
     public ReadingProgress readProgress(String book)throws Exception {
@@ -110,7 +169,8 @@ public final class FanqiePlugin implements ReaderPlugin {
             if(!item.matches("[0-9]+")||timestamp<=0)continue;
             int paragraph=p.optInt("paragraph_id",-1),offset=p.optInt("paragraph_offset",0);JSONObject position=p.optJSONObject("progress_pos_info_v2");
             if(paragraph<0&&position!=null&&position.optInt("start_container_index",-1)==0){paragraph=position.optInt("start_element_index",-1);offset=position.optInt("start_element_offset",0);}
-            result.put(book,new ReadingProgress(book,item,Math.max(0,p.optInt("real_chapter_order",1)-1),paragraph,Math.max(0,offset),-1,timestamp,p.optDouble("progress_rate",0),p.optDouble("page_progress_rate",0),p.optString("content_md5"),false));
+            int order=p.optInt("real_chapter_order",0);
+            result.put(book,new ReadingProgress(book,item,(order>0?order-1:-1),paragraph,Math.max(0,offset),-1,timestamp,p.optDouble("progress_rate",0),p.optDouble("page_progress_rate",0),p.optString("content_md5"),false));
         }
         return result;
     }
@@ -121,7 +181,7 @@ public final class FanqiePlugin implements ReaderPlugin {
     }
     public void uploadProgress(ReadingProgress progress)throws Exception {requireLogin();app("/reading/bookapi/read_progress/upload/v/",params(),progressBody(progress),false);}
     private void negotiateKey()throws Exception {
-        requireLogin();ensureDevice();JSONObject account=web("/passport/account/info/v2/",params("aid","1967"),null);String uid=first(account,"user_id_str","user_id");if(!uid.matches("[1-9][0-9]+"))throw new Exception("登录已失效，请重新导入 Cookie");
+        requireLogin();ensureDevice();JSONObject account=web(ACCOUNT_PATH,params("aid","1967"),null);String uid=first(account,"user_id_str","user_id");if(!uid.matches("[1-9][0-9]+"))throw new Exception("登录已失效，请重新导入 Cookie");
         byte[] payload=ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN).putLong(Long.parseLong(device)).putLong(Long.parseLong(uid)).array(),iv=DesktopSigner.utf(UUID.randomUUID().toString().substring(0,16));
         String encrypted=Base64.getEncoder().encodeToString(DesktopSigner.join(iv,DesktopSigner.aes(payload,SEED,iv,true)));
         JSONObject d=appData("/reading/crypt/registerkey",params(),new JSONObject().put("content",encrypted).put("keyver",1));contentKey=DesktopSigner.unblob(d.getString("key"),SEED);keyVersion=d.getString("keyver");if(contentKey.length!=16)throw new Exception("内容密钥无效");
@@ -178,6 +238,39 @@ public final class FanqiePlugin implements ReaderPlugin {
         requireLogin();JSONObject body=publicationBody(chapter,para,text);JSONObject d=appData("/reading/ugc/novel_comment/add/v/",params(),body);String id=first(d,"comment_id");if(id.isEmpty())id=first(object(d,"comment"),"comment_id");if(id.isEmpty())throw new Exception("服务端未返回段评编号，请先刷新确认，勿重复提交");return id;
     }
     static byte[] readLimited(InputStream in,int limit)throws Exception {try(InputStream input=in;ByteArrayOutputStream out=new ByteArrayOutputStream()){byte[] b=new byte[8192];int n;while((n=input.read(b))!=-1){if(out.size()+n>limit)throw new IOException("响应内容过大");out.write(b,0,n);}return out.toByteArray();}}
+    // Use fixed labels only. Neither the request URL nor response data may cross the provider boundary.
+    private static String requestLabel(String path) {
+        switch (path) {
+            case ACCOUNT_PATH: return "账号查询";
+            case "/service/2/device_register/": return "设备注册";
+            case "/reading/crypt/registerkey": return "阅读密钥协商";
+            case "/reading/reader/full/v/": return "章节正文";
+            case "/reading/bookapi/directory/all_items/v/": return "章节目录";
+            case "/reading/bookapi/bookshelf/info/v:version/": return "云书架";
+            case "/api/book/simple/info": return "书架书目信息";
+            case "/api/bookshelf/multidetail": return "书籍详情";
+            case "/reading/bookapi/search/tab/v": return "搜索";
+            case "/reading/bookapi/read_progress/get/v/": return "进度查询";
+            case "/reading/bookapi/read_progress/upload/v/": return "进度上传";
+            case "/reading/ugc/idea/comment_list/v/":
+            case "/reading/ugc/idea/list/v/": return "段评查询";
+            case "/reading/ugc/novel_comment/add/v/": return "段评发布";
+            default: return "接口";
+        }
+    }
+
+    private static final class EmptyResponse extends IOException {
+        EmptyResponse(String path) {
+            super("番茄" + requestLabel(path) + "返回空响应（HTTP 200）");
+        }
+    }
+
+    static String responseText(String path, byte[] bytes) throws IOException {
+        String text = new String(bytes, StandardCharsets.UTF_8);
+        if (text.trim().isEmpty()) throw new EmptyResponse(path);
+        return text;
+    }
+
     private static final class HttpsTransport implements Transport {
         public JSONObject call(String host,String path,String query,byte[] body,Map<String,String> headers)throws Exception {
             if(!Arrays.asList(WEB,APP,"i.snssdk.com").contains(host)||!path.startsWith("/")||path.contains(".."))throw new Exception("拒绝未知服务器");
@@ -186,7 +279,12 @@ public final class FanqiePlugin implements ReaderPlugin {
             try{c.setConnectTimeout(12000);c.setReadTimeout(25000);c.setInstanceFollowRedirects(false);c.setUseCaches(false);for(Map.Entry<String,String> h:headers.entrySet())c.setRequestProperty(h.getKey(),h.getValue());c.setRequestProperty("Accept-Encoding","identity");
                 if(body!=null){c.setRequestMethod("POST");c.setDoOutput(true);c.setRequestProperty("Content-Type","application/json; charset=utf-8");c.setFixedLengthStreamingMode(body.length);try(OutputStream out=c.getOutputStream()){out.write(body);}}
                 int status=c.getResponseCode();if(status!=200)throw new IOException(status==429?"请求过快，请稍后再试":"网络请求失败 HTTP "+status);
-                byte[] result=readLimited(c.getInputStream(),8*1024*1024);if(result.length==0)throw new IOException("接口返回空响应，请稍后重试");try{return new JSONObject(new String(result,StandardCharsets.UTF_8));}catch(JSONException ex){throw new IOException("接口响应格式已变化");}
+                String text = responseText(path, readLimited(c.getInputStream(), 8 * 1024 * 1024));
+                try {
+                    return new JSONObject(text);
+                } catch (JSONException ex) {
+                    throw new IOException("番茄" + requestLabel(path) + "响应格式异常（HTTP 200）");
+                }
             }finally{c.disconnect();}
         }
     }

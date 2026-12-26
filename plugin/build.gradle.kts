@@ -22,8 +22,8 @@ android {
         applicationId = "com.watchreader.fanqie"
         minSdk = 29
         targetSdk = 29
-        versionCode = 15
-        versionName = "0.5.3"
+        versionCode = 19
+        versionName = "0.5.7"
         testInstrumentationRunner = "com.watchreader.fanqie.ShelfDataInstrumentation"
     }
 
@@ -90,6 +90,7 @@ kotlin {
 }
 
 dependencies {
+    testImplementation(libs.junit)
     implementation(libs.mochi.compose)
     implementation(libs.mochi.ios)
     implementation(libs.mochi.icons)

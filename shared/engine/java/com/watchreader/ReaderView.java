@@ -594,6 +594,21 @@ public class ReaderView extends View {
         return Math.min(100f, current.endChar * 100f / book.charCount());
     }
 
+    /** Count only the laid-out body, never chrome, whitespace or punctuation. */
+    public int visibleCharacterCount() {
+        if (current == null || current.lineTexts == null) return 0;
+        int count = 0;
+        for (String line : current.lineTexts) {
+            if (line == null) continue;
+            for (int i = 0; i < line.length();) {
+                int cp = line.codePointAt(i);
+                if (Character.isLetterOrDigit(cp)) count++;
+                i += Character.charCount(cp);
+            }
+        }
+        return count;
+    }
+
     public int getPageIndex() {
         return pageIndex;
     }
